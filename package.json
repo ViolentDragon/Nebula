@@ -1,7 +1,7 @@
 {
   "name": "nebula-media",
   "productName": "Nebula",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "星云影库 — 桌面媒体库与播放器，支持网盘挂载、自动归类、内嵌 mpv 播放",
   "main": "dist/main/index.js",
   "private": true,
@@ -28,7 +28,7 @@
     "productName": "Nebula",
     "copyright": "Copyright © 2026 Nebula",
     "directories": {
-      "output": "release",
+      "output": "release/v${version}",
       "buildResources": "build"
     },
     "files": [

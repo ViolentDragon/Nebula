@@ -1,4 +1,5 @@
 import { openDatabase, type SqliteHandle, type SqlValue } from './sqlite';
+import { USER_PROFILE_KEY } from '../user-profile';
 import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, SCHEMA_VERSION, WORK_KEY } from './schema';
 import { TMDB_CREDENTIAL_KEY, type TmdbMetadata, type TmdbWork } from '../metadata/tmdb';
 import { NUMBERED_TITLE_PREFIX, parseMediaFile } from '../scan/namer';
@@ -750,7 +751,7 @@ export function createRepository(file: string): Repository {
 
     getAllSettings() {
       const out: Record<string, unknown> = {};
-      for (const row of db.prepare('SELECT key, value FROM settings WHERE key != ?').all(TMDB_CREDENTIAL_KEY)) {
+      for (const row of db.prepare('SELECT key, value FROM settings WHERE key NOT IN (?, ?)').all(TMDB_CREDENTIAL_KEY, USER_PROFILE_KEY)) {
         try {
           out[mustStr(row['key'])] = JSON.parse(mustStr(row['value'], 'null'));
         } catch {

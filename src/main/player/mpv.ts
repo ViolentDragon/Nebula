@@ -101,7 +101,7 @@ export class MpvController extends EventEmitter {
     if (this.opts.extraArgs?.length) args.push(...this.opts.extraArgs);
     if (this.opts.wid) {
       args.push(`--wid=${this.opts.wid}`, "--osc=no", "--fullscreen=no", "--force-window=no", "--window-dragging=no",
-        "--input-vo-keyboard=yes", "--input-cursor=yes", "--input-cursor-passthrough=no", "--input-default-bindings=no", "--input-doubleclick-time=0");
+        "--input-vo-keyboard=yes", "--input-cursor=yes", "--input-default-bindings=no", "--input-doubleclick-time=0");
     }
 
     this.stopping = false;
@@ -193,7 +193,7 @@ export class MpvController extends EventEmitter {
 
   private async bindEmbeddedControls(): Promise<void> {
     const bindings = PLAYBACK_SHORTCUTS.flatMap(({ code, mpv, repeat }) => {
-      const command = (repeat ? "repeatable " : "norepeat ") + "script-message " + CONTROL_MESSAGE + " " + code;
+      const command = (repeat ? "repeatable " : "") + "script-message " + CONTROL_MESSAGE + " " + code;
       const letter = mpv.length === 1;
       return (letter ? [mpv, mpv.toUpperCase()] : [mpv]).map((key) => ["keybind", key, command]);
     });

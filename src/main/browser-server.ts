@@ -6,6 +6,8 @@ import { BROWSER_SOURCE_PATH, isBrowserSourceChannel, type BrowserSourceChannel 
 import { IPC } from '../shared/ipc-contract';
 import { GENRES, SECTION_LABEL, type BrowseQuery, type Genre, type LibrarySection, type MediaItem, type ScanScope, type StorageSource } from '../shared/types';
 import type { Repository } from './db';
+import { loadLibraryMenuOrder, saveLibraryMenuOrder } from './library-menu';
+import { loadUserProfile, saveUserProfile } from './user-profile';
 import { log } from './logger';
 import { listSourceDirectory, validateScanScope } from './scan/scope';
 import { createAliyunQrLogin } from './sources/aliyun-qr';
@@ -99,6 +101,14 @@ export async function startBrowserServer(repo: Repository, rendererDir: string, 
       }
       case IPC.sourcesList:
         return repo.listSources().filter((source) => source.config.kind === 'aliyun').map(publicSource);
+      case IPC.profileGet:
+        return loadUserProfile(repo);
+      case IPC.profileUpdate:
+        return saveUserProfile(repo, payload['profile']);
+      case IPC.libraryMenuGet:
+        return loadLibraryMenuOrder(repo);
+      case IPC.libraryMenuUpdate:
+        return saveLibraryMenuOrder(repo, payload['order']);
       case IPC.libraryBrowse: {
         const result = repo.browse(libraryQuery(payload));
         return {

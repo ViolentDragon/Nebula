@@ -9,7 +9,6 @@ import {
   type CatalogEntry,
   type ExternalPlayerInfo,
   type Genre,
-  type LibrarySection,
   type MediaItem,
   type PlayerConfig,
   type PlayerEngine,
@@ -30,6 +29,10 @@ import { InlineVideo } from './InlineVideo';
 import { api, isBrowserPreview } from './api';
 import { TmdbAttribution, TmdbSettings } from './TmdbSettings';
 import { usePointerMotion } from './motion';
+import { DEFAULT_LIBRARY_MENU, type LibraryMenuKey } from '../shared/library-menu';
+import { MenuOrderSettings } from './MenuOrderSettings';
+import { DEFAULT_USER_PROFILE, type UserProfile } from '../shared/user-profile';
+import { ProfileAvatar, ProfileSettings } from './ProfileSettings';
 
 const PAGE_SIZE = 36;
 type GenreFilter = Genre | 'untagged' | '';
@@ -40,7 +43,8 @@ type SeriesPageData = SeriesData & { resume?: ResumePoint };
 type WatchSelection = { item: MediaItem; series: SeriesData | null };
 type ViewPosition = { top: number; trigger: HTMLElement | null; key?: string };
 
-type NavKey = LibrarySection | 'all' | 'continue' | 'sources' | 'settings';
+type NavKey = LibraryMenuKey | 'settings';
+type SettingsSection = 'profile' | 'system' | 'sources' | 'playback' | 'tmdb' | 'updates';
 type AddSourceSelection = 'cloud' | 'local' | 'webdav' | CloudDriveId;
 type Subpage =
   | { kind: 'add'; selection: AddSourceSelection }
@@ -58,38 +62,39 @@ function sourceKindLabel(source: StorageSource): string {
   return CLOUD_DRIVES.find((drive) => drive.id === sourceDriveId(source))?.name ?? SOURCE_KIND_LABEL[source.kind];
 }
 
-const NAV: Array<{ key: NavKey; label: string; icon: IconName }> = [
-  { key: 'all', label: '影库首页', icon: 'home' },
-  { key: 'movie', label: '电影', icon: 'movie' },
-  { key: 'tv', label: '电视剧', icon: 'tv' },
-  { key: 'anime', label: '动漫', icon: 'anime' },
-  { key: 'music', label: '音乐', icon: 'music' },
-  { key: 'photo', label: '照片', icon: 'photo' },
-  { key: 'continue', label: '继续观看', icon: 'continue' },
+const NAV: Record<LibraryMenuKey, { label: string; icon: IconName }> = {
+  all: { label: '影库首页', icon: 'home' },
+  movie: { label: '电影', icon: 'movie' },
+  tv: { label: '电视剧', icon: 'tv' },
+  anime: { label: '动漫', icon: 'anime' },
+  music: { label: '音乐', icon: 'music' },
+  photo: { label: '照片', icon: 'photo' },
+  continue: { label: '继续观看', icon: 'continue' },
+};
+
+const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconName }> = [
+  { id: 'profile', label: '个人信息', icon: 'person' },
+  { id: 'system', label: '系统', icon: 'settings' },
+  { id: 'sources', label: '存储源', icon: 'sources' },
+  { id: 'playback', label: '播放设置', icon: 'play' },
+  { id: 'tmdb', label: '影视元数据', icon: 'movie' },
+  { id: 'updates', label: '关于与更新', icon: 'info' },
 ];
 
-const MANAGEMENT_NAV = [
-  { key: 'sources', label: '存储源', icon: 'sources' },
-  { key: 'settings', label: '设置', icon: 'settings' },
-] as const;
-
-function RailGroup({ items, current, label, sourceCount, onNavigate }: {
-  items: ReadonlyArray<{ key: NavKey; label: string; icon: IconName }>;
+function RailGroup({ order, current, onNavigate }: {
+  order: readonly LibraryMenuKey[];
   current: NavKey;
-  label: string;
-  sourceCount?: number;
-  onNavigate: (nav: NavKey) => void;
+  onNavigate: (nav: LibraryMenuKey) => void;
 }) {
-  const active = items.findIndex(({ key }) => current === key);
-  return <nav className="nav" aria-label={label}>
+  const active = order.findIndex((key) => current === key);
+  return <nav className="nav" aria-label="媒体库">
     <div className="nav__items" style={{ '--active-index': Math.max(0, active) } as CSSProperties}>
       <span className="nav__indicator" data-active={active !== -1} aria-hidden="true" />
-      {items.map(({ key, label: title, icon }) => <button key={key}
+      {order.map((key) => <button key={key}
         className={'nav__item' + (current === key ? ' is-active' : '')}
-        aria-current={current === key ? 'page' : undefined} title={title} onClick={() => onNavigate(key)}>
-        <Icon name={icon} />
-        <span className="nav__label">{title}</span>
-        {key === 'sources' && sourceCount ? <span className="nav__count">{sourceCount}</span> : null}
+        aria-current={current === key ? 'page' : undefined} title={NAV[key].label} onClick={() => onNavigate(key)}>
+        <Icon name={NAV[key].icon} />
+        <span className="nav__label">{NAV[key].label}</span>
       </button>)}
     </div>
   </nav>;
@@ -169,6 +174,9 @@ function Poster({ item, big }: { item: MediaItem | SeriesSummary | null; big?: b
 export default function App() {
   const appMotion = usePointerMotion();
   const [nav, setNav] = useState<NavKey>('all');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('profile');
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [menuOrder, setMenuOrder] = useState<LibraryMenuKey[] | null>(null);
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<'added' | 'title' | 'year' | 'rating'>('added');
   const [genre, setGenre] = useState<GenreFilter>('');
@@ -209,7 +217,7 @@ export default function App() {
 
   const refreshLibrary = useCallback(() => setLibraryVersion((value) => value + 1), []);
   const isCatalog = nav === 'all' || nav === 'movie' || nav === 'tv' || nav === 'anime';
-  const hasLibrary = nav !== 'sources' && nav !== 'settings' && nav !== 'continue';
+  const hasLibrary = nav !== 'settings' && nav !== 'continue';
   const catalogTools = hasLibrary && !detail && !subpage && !watching;
   const scanning = scan && !['done', 'cancelled', 'error'].includes(scan.phase);
   const canScan = sources.some((source) => source.enabled && source.config.scanScope?.mode !== 'pending');
@@ -274,7 +282,7 @@ export default function App() {
   };
 
   const loadLibrary = useCallback(async () => {
-    if (nav === 'sources' || nav === 'settings' || nav === 'continue') return;
+    if (nav === 'settings' || nav === 'continue') return;
     const request = ++libraryRequest.current;
     setLoading(true);
     setLibraryError(null);
@@ -320,6 +328,14 @@ export default function App() {
   useEffect(() => {
     void loadSources();
     void call<AppSettings>(IPC.settingsGet).then(setSettings).catch((err: Error) => notify(err.message));
+    void call<UserProfile>(IPC.profileGet).then(setProfile).catch((err: Error) => {
+      setProfile(DEFAULT_USER_PROFILE);
+      notify(err.message);
+    });
+    void call<LibraryMenuKey[]>(IPC.libraryMenuGet).then(setMenuOrder).catch((err: Error) => {
+      setMenuOrder([...DEFAULT_LIBRARY_MENU]);
+      notify(err.message);
+    });
     void call<{ mpvPath: string | null }>(IPC.mpvLocate).catch(() => undefined);
     const refreshSources = () => { void loadSources(); };
     window.addEventListener('focus', refreshSources);
@@ -500,13 +516,7 @@ export default function App() {
     [],
   );
 
-  const navLabel = useMemo(() => {
-    if (nav === 'sources') return '存储源';
-    if (nav === 'settings') return '设置';
-    if (nav === 'continue') return '继续观看';
-    if (nav === 'all') return '影库首页';
-    return SECTION_LABEL[nav];
-  }, [nav]);
+  const navLabel = nav === 'settings' ? '设置' : NAV[nav].label;
 
   const changeNav = (next: NavKey) => {
     watchReturn.current = null;
@@ -531,6 +541,11 @@ export default function App() {
     workspace.current?.scrollTo({ top: 0, behavior: 'instant' });
   };
 
+  const openSettings = (section: SettingsSection) => {
+    changeNav('settings');
+    setSettingsSection(section);
+  };
+
   useEffect(() => {
     if (!catalogTools) return;
     const focusSearch = (event: KeyboardEvent) => {
@@ -548,20 +563,18 @@ export default function App() {
       <div className="window-drag" aria-hidden="true" />
       <aside className="sidebar">
         <div className="brand">
-          <span className="brand__mark"><Icon name="anime" /></span>
-          <div>
-            <div className="brand__name">Nebula</div>
+          <button className="brand__button" aria-label="设置" title="设置"
+            aria-current={nav === 'settings' ? 'page' : undefined} onClick={() => openSettings('profile')}>
+            <ProfileAvatar src={profile?.avatar ?? null} className="brand__mark" />
+            <span className="brand__badge" aria-hidden="true"><Icon name="settings" /></span>
+          </button>
+          <div className="brand__identity">
+            <div className="brand__name" title={profile?.name ?? 'Nebula'}>{profile?.name ?? 'Nebula'}</div>
             <div className="brand__sub">{isBrowserPreview ? '浏览器版' : '星云影库'}</div>
           </div>
         </div>
 
-        <RailGroup items={NAV} label="媒体库" current={nav} onNavigate={changeNav} />
-        <RailGroup items={MANAGEMENT_NAV} label="管理" current={nav} sourceCount={sources.length} onNavigate={changeNav} />
-        <div className="sidebar__footer">
-          <button className="btn sidebar__add" title="添加存储源" onClick={() => openAddSource('cloud')}>
-            <Icon name="plus" /> <span>添加存储源</span>
-          </button>
-        </div>
+        <RailGroup order={menuOrder ?? DEFAULT_LIBRARY_MENU} current={nav} onNavigate={changeNav} />
       </aside>
 
       <main className="main">
@@ -571,7 +584,7 @@ export default function App() {
 
         <header className="topbar" hidden={watching}>
           <div className="topbar__title">
-            <Icon name={NAV.find((entry) => entry.key === nav)?.icon ?? (nav === 'settings' ? 'settings' : 'sources')} />
+            <Icon name={nav === 'settings' ? 'settings' : NAV[nav].icon} />
             <span key={nav} className="topbar__name">{navLabel}</span>
           </div>
           <div className="topbar__spacer" />
@@ -589,9 +602,6 @@ export default function App() {
               <option value="rating">按评分</option>
             </select>
           </> : null}
-          {!subpage && !isBrowserPreview ? <button className="btn btn--ghost scan-action" onClick={() => void startScan()} disabled={!canScan || Boolean(scanning)}>
-            <Icon name="scan" /> 扫描全部
-          </button> : null}
         </header>
 
         {!watching && scan && scanning ? (
@@ -623,23 +633,37 @@ export default function App() {
         <div className="workspace-scroll" ref={workspace} hidden={watching}>
           <div className="workspace-page" hidden={Boolean(subpage)}>
         {nav === 'settings' ? (
-          <SettingsPanel settings={settings} onSave={updateSettings} sources={sources} onOpenAddSource={openAddSource} />
-        ) : nav === 'sources' ? (
-          <SourcesPanel
-            sources={sources}
-            onAdd={() => openAddSource('cloud')}
-            onRemove={async (id) => {
-              await call(IPC.sourcesRemove, { id });
-              await loadSources();
-              refreshLibrary();
-              notify('已移除存储源');
-            }}
-            onTest={(id) => call<{ ok: boolean; message: string }>(IPC.sourcesTest, { id })}
-            onScan={(id) => void startScan(id)}
-            scanning={scan && scanning ? scan.sourceId : null}
-            onBrowse={(source) => openSubpage({ kind: 'browse', source })}
-            onScope={(source) => openSubpage({ kind: 'scan-scope', source })}
-          />
+          <SettingsPanel settings={settings} onSave={updateSettings}
+            section={settingsSection} onSection={setSettingsSection}
+            profileSettings={<ProfileSettings profile={profile} onSave={async (draft) => {
+              setProfile(await call<UserProfile>(IPC.profileUpdate, { profile: draft }));
+            }} />}
+            menuSettings={<MenuOrderSettings order={menuOrder} items={NAV} onSave={async (order) => {
+              setMenuOrder(await call<LibraryMenuKey[]>(IPC.libraryMenuUpdate, { order }));
+            }} />}
+            sourceSettings={(
+              <>
+                <SourcesPanel
+                  sources={sources}
+                  onAdd={() => openAddSource('cloud')}
+                  onRemove={async (id) => {
+                    await call(IPC.sourcesRemove, { id });
+                    await loadSources();
+                    refreshLibrary();
+                    notify('已移除存储源');
+                  }}
+                  onTest={(id) => call<{ ok: boolean; message: string }>(IPC.sourcesTest, { id })}
+                  onScan={(id) => void startScan(id)}
+                  onScanAll={() => void startScan()} canScanAll={canScan && !scanning}
+                  scanning={scan && scanning ? scan.sourceId : null}
+                  onBrowse={(source) => openSubpage({ kind: 'browse', source })}
+                  onScope={(source) => openSubpage({ kind: 'scan-scope', source })}
+                />
+                <div className="surface settings-section">
+                  <CloudDrivePicker sources={sources} onChoose={openAddSource} />
+                </div>
+              </>
+            )} />
         ) : detail ? (
           <SeriesDetail
             data={detail}
@@ -686,7 +710,7 @@ export default function App() {
         ) : (
           <LibraryView key={nav} home={nav === 'all'} video={isCatalog} label={navLabel} entries={entries} sourceCount={sources.length}
             total={total} loading={loading} error={libraryError} search={search} genre={genre} page={page} busy={busy}
-            detailPending={detailPending} onAddSource={() => openAddSource('cloud')} onSources={() => changeNav('sources')}
+            detailPending={detailPending} onAddSource={() => openAddSource('cloud')} onSources={() => openSettings('sources')}
             onRetry={refreshLibrary} onGenre={(value) => { setGenre(value); setPage(0); }} onClear={() => { setSearch(''); setGenre(''); setPage(0); }}
             onPage={setPage} onOpenSeries={(key) => void openSeries(key)} onOpenItem={openItem}
             onOpenMovie={(item) => openSubpage({ kind: 'movie', item })}
@@ -715,7 +739,8 @@ export default function App() {
             allowScan={!isBrowserPreview} onBack={() => setSubpage(null)} onSave={async (scope, scanNow) => {
               const updated = await call<StorageSource>(IPC.sourcesScanScope, { sourceId: subpage.source.id, scope });
               setSubpage((current) => current === subpage ? null : current);
-              setNav('sources');
+              setNav('settings');
+              setSettingsSection('sources');
               await loadSources();
               if (scanNow) void startScan(updated.id);
               else notify('扫描范围已保存');
@@ -957,7 +982,7 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
 
       {!home || !showHero ? <PageHeading
         title={search.trim() ? '搜索结果' : label}
-        icon={search.trim() ? 'search' : NAV.find((entry) => entry.label === label)?.icon}
+        icon={search.trim() ? 'search' : Object.values(NAV).find((entry) => entry.label === label)?.icon}
         description={search.trim() ? `关键词「${search.trim()}」` : undefined}
       /> : null}
 
@@ -1008,7 +1033,7 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
                   <span className="card__shine" aria-hidden="true" />
                   <span className="catalog-card__section">{SECTION_LABEL[item.section]}</span>
                   {item.rating !== null ? <span className="catalog-card__rating" title="TMDB 评分">★ {item.rating.toFixed(1)}</span> : null}
-                  <span className="catalog-card__action" aria-hidden="true"><Icon name={seriesKey ? 'forward' : 'play'} /></span>
+                  <span className="catalog-card__action" aria-hidden="true"><Icon name="play" /></span>
                 </div>
                 <div className="card__body">
                   <div className="card__title">{name}</div>
@@ -1225,7 +1250,7 @@ function EpisodePicker({ seasons, selectedSeason, onSelectSeason, activeId, busy
   </section>;
 }
 
-function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onScope, scanning }: {
+function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onScope, scanning, onScanAll, canScanAll }: {
   sources: StorageSource[];
   onAdd: () => void;
   onRemove: (id: string) => Promise<void>;
@@ -1234,11 +1259,20 @@ function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onSc
   onBrowse: (source: StorageSource) => void;
   onScope: (source: StorageSource) => void;
   scanning: string | null;
+  onScanAll: () => void;
+  canScanAll: boolean;
 }) {
   return (
-    <section className="panel">
-      <PageHeading title="存储源" icon="sources" description="管理影库连接，浏览目录和扫描媒体。"
-        action={<button className="btn btn--primary" onClick={onAdd}><Icon name="plus" /> 添加存储源</button>} />
+    <section className="surface settings-section" aria-labelledby="settings-sources">
+      <header className="section-heading source-settings__heading">
+        <h2 id="settings-sources">存储源</h2>
+        <div className="source-settings__actions">
+          {!isBrowserPreview && sources.length > 0 ? <button className="btn btn--ghost" disabled={!canScanAll} onClick={onScanAll}>
+            <Icon name="scan" /> 扫描全部
+          </button> : null}
+          <button className="btn btn--primary" onClick={onAdd}><Icon name="plus" /> 添加存储源</button>
+        </div>
+      </header>
       {sources.length === 0 ? (
         <Empty icon="sources" title="还没有存储源" text="添加网盘、本地目录或 WebDAV 后，即可扫描媒体。" />
       ) : (
@@ -1392,13 +1426,19 @@ function CloudDrivePicker({
 function SettingsPanel({
   settings,
   onSave,
-  sources,
-  onOpenAddSource,
+  section,
+  onSection,
+  profileSettings,
+  menuSettings,
+  sourceSettings,
 }: {
   settings: AppSettings | null;
   onSave: (patch: Partial<AppSettings>) => Promise<void>;
-  sources: StorageSource[];
-  onOpenAddSource: (id: CloudDriveId) => void;
+  section: SettingsSection;
+  onSection: (section: SettingsSection) => void;
+  profileSettings: ReactNode;
+  menuSettings: ReactNode;
+  sourceSettings: ReactNode;
 }) {
   const [mpvPath, setMpvPath] = useState(settings?.mpvPath ?? '');
   const [hwdec, setHwdec] = useState(settings?.hardwareDecode ?? true);
@@ -1483,15 +1523,19 @@ function SettingsPanel({
 
   return (
     <section className="panel">
-      <PageHeading title="设置" icon="settings" description="配置播放方式、网盘连接、影视元数据和应用更新。" />
+      <PageHeading title="设置" icon="settings" />
       <nav className="settings-nav" aria-label="设置分类">
-        <a href="#playback-settings"><Icon name="play" /> 播放设置</a>
-        <a href="#cloud-settings"><Icon name="cloud" /> 网盘连接</a>
-        {!isBrowserPreview ? <a href="#tmdb-settings"><Icon name="movie" /> 影视元数据</a> : null}
-        <a href="#update-settings"><Icon name="scan" /> 关于与更新</a>
+        {SETTINGS_SECTIONS.filter(({ id }) => !isBrowserPreview || id !== 'tmdb').map(({ id, label, icon }) => (
+          <button key={id} type="button" aria-pressed={section === id} onClick={() => onSection(id)}>
+            <Icon name={icon} /> {label}
+          </button>
+        ))}
       </nav>
 
-      <section className="surface settings-section" id="playback-settings">
+      {section === 'profile' ? profileSettings : null}
+      {section === 'system' ? menuSettings : null}
+      {section === 'sources' ? sourceSettings : null}
+      <section className="surface settings-section" id="playback-settings" hidden={section !== 'playback'}>
       <header className="section-heading"><h2>播放设置</h2></header>
       <fieldset className="settings-fields" disabled={!settings || saving}>
       <fieldset className="field engine-field">
@@ -1641,13 +1685,9 @@ function SettingsPanel({
       </details>
       </section>
 
-      <section className="surface settings-section" id="cloud-settings">
-        <CloudDrivePicker sources={sources} onChoose={onOpenAddSource} />
-      </section>
+      {!isBrowserPreview && section === 'tmdb' ? <TmdbSettings /> : null}
 
-      {!isBrowserPreview ? <TmdbSettings /> : null}
-
-      <section className="surface settings-section" id="update-settings">
+      <section className="surface settings-section" id="update-settings" hidden={section !== 'updates'}>
       <div className="section-heading">
         <h2>关于与更新</h2>
         <span className="drive-count">v{version || '—'}</span>

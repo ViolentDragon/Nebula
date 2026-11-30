@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BROWSER_SOURCE_PATH } from '../src/shared/browser';
 import { IPC, type Rpc } from '../src/shared/ipc-contract';
+import { DEFAULT_LIBRARY_MENU } from '../src/shared/library-menu';
 import type { BrowseResult, MediaItem, StorageSource } from '../src/shared/types';
 import { LocalProvider } from '../src/main/sources/local';
 import { scanSource } from '../src/main/scan/scanner';
@@ -116,6 +117,19 @@ test('浏览器扫码确认后只保存一次存储源，响应隐藏令牌', as
   await call(IPC.sourcesScanScope, { sourceId, scope: { mode: 'all' } });
   assert.equal(repo.listSources()[0]?.config.scanScope?.mode, 'all');
   assert.equal(polls, 3);
+  assert.deepEqual(await call(IPC.libraryMenuGet), DEFAULT_LIBRARY_MENU);
+  assert.deepEqual(await call(IPC.profileGet), { name: 'Nebula', bio: '', avatar: null });
+  const profile = { name: '夜航员', bio: '记录看过的电影', avatar: null };
+  assert.deepEqual(await call(IPC.profileUpdate, { profile: { ...profile, name: '  夜航员  ' } }), profile);
+  const invalidProfile = await send(IPC.profileUpdate, { profile: { ...profile, avatar: 'https://invalid.example/avatar.jpg' } });
+  assert.equal((await invalidProfile.json() as Rpc<unknown>).ok, false);
+  assert.deepEqual(await call(IPC.profileGet), profile);
+  const customOrder = [...DEFAULT_LIBRARY_MENU].reverse();
+  assert.deepEqual(await call(IPC.libraryMenuUpdate, { order: customOrder }), customOrder);
+  assert.deepEqual(await call(IPC.libraryMenuGet), customOrder);
+  const invalidOrder = await send(IPC.libraryMenuUpdate, { order: ['movie', 'movie'] });
+  assert.equal((await invalidOrder.json() as Rpc<unknown>).ok, false);
+  assert.deepEqual(await call(IPC.libraryMenuGet), customOrder);
 
   const files = ['北境之旅.S01E01.mkv', '北境之旅.S01E02.mkv', '3.Idiots.2009.1080p.mkv'];
   for (const file of files) writeFileSync(join(renderer, file), 'x');

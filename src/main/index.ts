@@ -5,6 +5,8 @@ import { readFile, stat } from 'node:fs/promises';
 import { initLogger, log } from './logger';
 import { IPC, type LocalPathMode, type Rpc } from '../shared/ipc-contract';
 import { listLocalPaths } from './local-paths';
+import { loadLibraryMenuOrder, saveLibraryMenuOrder } from './library-menu';
+import { loadUserProfile, saveUserProfile, USER_PROFILE_KEY } from './user-profile';
 import { DEFAULT_PLAYER_CONFIG } from '../shared/types';
 import type {
   AliyunSourceConfig,
@@ -625,12 +627,13 @@ function createWindow(): void {
                 const nodes = [...document.querySelectorAll('button, [role="button"], label, .nav__item, .tab')];
                 const T = ${JSON.stringify('__TEXT__')};
                 // 精确匹配优先：否则「存储源」会被「+ 添加存储源」按钮抢走
-                const exact = nodes.find((el) => el.textContent && el.textContent.trim() === T);
+                const labelOf = (el) => (el.getAttribute('aria-label') || el.textContent || '').trim();
+                const exact = nodes.find((el) => labelOf(el) === T);
                 if (exact) { exact.click(); return true; }
                 // 其次取最短的包含项（最贴近目标，避免命中包裹性容器）
                 const partial = nodes
-                  .filter((el) => el.textContent && el.textContent.includes(T))
-                  .sort((a, b) => a.textContent.trim().length - b.textContent.trim().length);
+                  .filter((el) => labelOf(el).includes(T))
+                  .sort((a, b) => labelOf(a).length - labelOf(b).length);
                 if (partial.length > 0) { partial[0].click(); return true; }
                 return false;
               })()`.replace(JSON.stringify('__TEXT__'), JSON.stringify(text)),
@@ -705,9 +708,14 @@ function registerIpc(): void {
   }));
 
   handle(IPC.settingsGet, () => settings);
+  handle(IPC.profileGet, () => loadUserProfile(repo));
+  handle(IPC.profileUpdate, (payload: { profile?: unknown }) => saveUserProfile(repo, payload?.profile));
+  handle(IPC.libraryMenuGet, () => loadLibraryMenuOrder(repo));
+  handle(IPC.libraryMenuUpdate, (payload: { order?: unknown }) => saveLibraryMenuOrder(repo, payload?.order));
 
   handle(IPC.settingsUpdate, async (patch: Partial<AppSettings>) => {
     if (Object.hasOwn(patch, TMDB_CREDENTIAL_KEY)) throw new Error('请在 TMDB 设置中更新凭据。');
+    if (Object.hasOwn(patch, USER_PROFILE_KEY)) throw new Error('请在个人信息中更新资料。');
     settings = { ...settings, ...patch };
     for (const [k, v] of Object.entries(patch)) repo.setSetting(k, v);
     if (patch.mpvPath !== undefined || patch.hardwareDecode !== undefined || patch.player !== undefined) {

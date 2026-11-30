@@ -1,89 +1,62 @@
 /**
- * 把最新构建同步到固定安装目录，并（可选）创建桌面快捷方式。
- *
- * 为什么需要它：之前每次只更新 release/win-unpacked，而用户运行的是
- * 另一个位置（安装目录或 portable 临时解压目录），导致「代码更新了但界面没变」。
- * 现在统一到一个固定路径，打包后自动同步。
- *
+ * 默认从当前版本目录启动程序。指定 NEBULA_DESKTOP_DIR 时，也可同步到另一个目录。
  * 用法：node scripts/deploy-desktop.mjs [--shortcut]
  */
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const SRC = join(ROOT, 'release', 'win-unpacked');
-const DEST = process.env['NEBULA_DESKTOP_DIR'] || join(ROOT, 'release', 'desktop');
-const MAKE_SHORTCUT = process.argv.includes('--shortcut');
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const source = join(root, 'release', `v${version}`, 'win-unpacked');
+const configuredDestination = process.env['NEBULA_DESKTOP_DIR'];
 
-function exists(p) {
-  try {
-    statSync(p);
-    return true;
-  } catch {
-    return false;
-  }
+function includesPath(parent, child) {
+  const childPath = relative(parent, child);
+  return !isAbsolute(childPath) && !/^\.\.(?:[\\/]|$)/.test(childPath);
 }
 
-function main() {
-  if (!exists(join(SRC, 'Nebula.exe'))) {
-    console.error(`[deploy] 找不到构建产物：${SRC}\\Nebula.exe，请先运行 npm run pack`);
-    process.exit(1);
+function install(from, to) {
+  if (includesPath(from, to) || includesPath(to, from)) {
+    throw new Error('安装目录与构建目录重叠，请指定独立的 NEBULA_DESKTOP_DIR');
   }
+  mkdirSync(to, { recursive: true });
+  if (relative(to, realpathSync(to)) !== '') throw new Error('安装目录指向其他位置');
+  for (const name of readdirSync(to)) rmSync(join(to, name), { recursive: true, force: true });
+  cpSync(from, to, { recursive: true });
+  console.log('[deploy] 程序已同步至 ' + to);
+}
 
-  console.log(`[deploy] 源：${SRC}`);
-  console.log(`[deploy] 目标：${DEST}`);
-
-  // 目标是安装目录时可能残留旧文件，先清空（保留目录本身）
-  if (exists(DEST)) {
-    try {
-      for (const name of readdirSync(DEST)) {
-        rmSync(join(DEST, name), { recursive: true, force: true });
-      }
-      console.log('[deploy] 已清空旧版本');
-    } catch (err) {
-      console.error(`[deploy] 无法清理目标目录（程序可能正在运行）：${err.message}`);
-      console.error('[deploy] 请先完全退出 Nebula 后重试');
-      process.exit(1);
-    }
-  } else {
-    mkdirSync(DEST, { recursive: true });
-  }
-
-  try {
-    cpSync(SRC, DEST, { recursive: true });
-  } catch (err) {
-    console.error(`[deploy] 复制失败：${err.message}`);
-    process.exit(1);
-  }
-
-  const exe = join(DEST, 'Nebula.exe');
-  console.log(`[deploy] 完成 → ${exe}`);
-
-  if (MAKE_SHORTCUT) {
-    const ps = `
-$ws = New-Object -ComObject WScript.Shell
-$desktop = [Environment]::GetFolderPath('Desktop')
-$sc = $ws.CreateShortcut((Join-Path $desktop '星云影库.lnk'))
-$sc.TargetPath = '${exe}'
-$sc.WorkingDirectory = '${DEST}'
-$sc.Description = '星云影库 Nebula'
-$sc.Save()
-$start = [Environment]::GetFolderPath('Programs')
-$sc2 = $ws.CreateShortcut((Join-Path $start '星云影库.lnk'))
-$sc2.TargetPath = '${exe}'
-$sc2.WorkingDirectory = '${DEST}'
-$sc2.Save()
-Write-Output 'shortcut-ok'
+function createShortcuts(exe) {
+  const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+  const command = `
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in 'Desktop', 'Programs') {
+  $shortcut = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($folder)) '星云影库.lnk'))
+  $shortcut.TargetPath = ${quote(exe)}
+  $shortcut.WorkingDirectory = ${quote(dirname(exe))}
+  $shortcut.Description = '星云影库 Nebula'
+  $shortcut.Save()
+}
 `;
-    try {
-      const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8' });
-      if (out.includes('shortcut-ok')) console.log('[deploy] 已创建桌面与开始菜单快捷方式：星云影库');
-    } catch (err) {
-      console.error(`[deploy] 创建快捷方式失败：${err.message}`);
-    }
-  }
+  execFileSync('powershell', ['-NoProfile', '-Command', command], { encoding: 'utf8', windowsHide: true });
+  console.log('[deploy] 已更新桌面与开始菜单快捷方式');
 }
 
-main();
+try {
+  if (!existsSync(join(source, 'Nebula.exe'))) {
+    throw new Error('找不到 ' + join(source, 'Nebula.exe') + '，请先运行 npm run pack');
+  }
+
+  const from = realpathSync(source);
+  const to = configuredDestination ? resolve(configuredDestination) : from;
+  if (relative(from, to) !== '') install(from, to);
+
+  const exe = join(to, 'Nebula.exe');
+  if (process.argv.includes('--shortcut')) createShortcuts(exe);
+  console.log('[deploy] ' + exe);
+} catch (error) {
+  console.error('[deploy] ' + error.message);
+  process.exitCode = 1;
+}
