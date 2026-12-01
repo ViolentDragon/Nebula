@@ -31,6 +31,7 @@ import { getDriveInfo, refreshToken, type AliyunToken, type DriveInfo } from './
 import { decryptSecret, encryptSecret } from './sources/secrets';
 import { createTmdbClient, normalizeTmdbCredential, TMDB_CREDENTIAL_KEY } from './metadata/tmdb';
 import { TmdbSync } from './metadata/sync';
+import { MobileSync } from './mobile-sync';
 import type { TmdbStatus } from '../shared/tmdb';
 import { createAliyunQrLogin } from './sources/aliyun-qr';
 import { parentOf, type StorageProvider } from './sources/types';
@@ -49,6 +50,7 @@ let startupError: string | undefined;
 let repo: Repository;
 let settings: AppSettings;
 let tmdbSync: TmdbSync;
+let mobileSync: MobileSync;
 let tmdbCredential = '';
 let checkingTmdbCredential = false;
 let controller: MpvController | null = null;
@@ -708,6 +710,9 @@ function registerIpc(): void {
   }));
 
   handle(IPC.settingsGet, () => settings);
+  handle(IPC.mobileSyncStatus, () => mobileSync.status());
+  handle(IPC.mobileSyncStart, ({ host }: { host: string }) => mobileSync.start(host));
+  handle(IPC.mobileSyncStop, () => mobileSync.stop());
   handle(IPC.profileGet, () => loadUserProfile(repo));
   handle(IPC.profileUpdate, (payload: { profile?: unknown }) => saveUserProfile(repo, payload?.profile));
   handle(IPC.libraryMenuGet, () => loadLibraryMenuOrder(repo));
@@ -962,6 +967,10 @@ async function bootstrap(): Promise<void> {
   mpvPath = located.path;
   log('[nebula] mpv:', located.message);
 
+  mobileSync = new MobileSync({ repo, providerFor: (id) => providerFor(requireSource(id)), artwork: libraryArtwork, isVideo,
+    onProgress: () => broadcast(IPC.evLibrary, { reason: 'mobile-playback' }),
+  });
+  void mobileSync.resume();
   registerIpc();
   createWindow();
   log('[nebula] bootstrap 完成');
@@ -1021,6 +1030,7 @@ process.on('unhandledRejection', (reason) => {
 });
 
 app.on('before-quit', () => {
+  mobileSync?.dispose();
   tmdbSync?.cancel();
   controller?.dispose();
   repo?.close();

@@ -926,3 +926,8 @@ h1[tabindex]:focus, .catalog-results:focus { outline: none; }
 @media (prefers-reduced-motion: reduce) {
   .brand__button:is(:hover, :active) { transform: none; }
 }
+
+.mobile-pair { display: flex; align-items: start; flex-wrap: wrap; gap: 16px; margin-top: 17px; }
+.mobile-pair img { border-radius: 12px; }
+.mobile-pair .field { flex: 1 1 230px; min-width: 0; }
+.mobile-pair .btn { align-self: start; }

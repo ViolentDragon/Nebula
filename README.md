@@ -66,6 +66,16 @@ npm run typecheck               # 主进程与渲染层分别做类型检查
 
 在浏览器版打开「添加存储源 → 网盘 → 阿里云盘」，用阿里云盘 App 扫码并确认。确认后可选择并保存扫描范围、浏览网盘文件夹。浏览器版与桌面版使用同一份存储源数据库，请使用启动窗口自动打开的页面。在本机服务运行期间，刷新同一个启动地址可以继续扫码。扫描媒体、播放以及添加其他存储源在桌面版完成。
 
+### 原生 Android 版
+
+Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 MediaPlayer，支持 Android 6.0 及以上。
+
+从 `release/android/Nebula-Android.apk` 安装后，打开「存储源」登录阿里云盘并勾选要扫描的文件夹，也可以直接扫描手机文件夹。手机端把影库和续播记录保存在本机。电脑关机时，手机仍可访问自己的影库和阿里云盘。播放格式取决于 Android 设备的系统解码器。
+
+需要查看电脑影库时，可以在桌面版的「设置 → 手机同步」开启共享，再在手机端的「存储源 → 连接电脑影库」配对。这个入口通过局域网 HTTPS 访问桌面影库及其续播记录。两端各自的影库和记录单独保存。
+
+开发时可在 Android Studio 打开 `android/`，使用 JDK 17 或更高版本、SDK 35 与 Gradle 8.13 构建。Windows 也可用 `scripts/build-android.ps1` 指定 Android 平台 jar、aapt2、R8、apksig 和 ZXing Core 3.5.4 来生成本地签名 APK。保留 `android/.build/local-debug.p12` 可用同一签名安装后续本地构建。
+
 ### 一键打包和发布
 
 在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本从本地和 GitHub 标签计算下一个补丁版本，验证并打包安装版与便携版，再将 Git 未忽略的工作区更改和版本文件提交到当前分支。分支与版本标签会一起推送到 `origin`。推送成功后，脚本等待 GitHub Actions 完成，并核实对应 Release 已发布安装版和便携版。

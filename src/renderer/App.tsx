@@ -28,6 +28,7 @@ import { ScanScopePage } from './ScanScopePage';
 import { InlineVideo } from './InlineVideo';
 import { api, isBrowserPreview } from './api';
 import { TmdbAttribution, TmdbSettings } from './TmdbSettings';
+import { MobileSyncSettings } from './MobileSyncSettings';
 import { usePointerMotion } from './motion';
 import { DEFAULT_LIBRARY_MENU, type LibraryMenuKey } from '../shared/library-menu';
 import { MenuOrderSettings } from './MenuOrderSettings';
@@ -44,7 +45,7 @@ type WatchSelection = { item: MediaItem; series: SeriesData | null };
 type ViewPosition = { top: number; trigger: HTMLElement | null; key?: string };
 
 type NavKey = LibraryMenuKey | 'settings';
-type SettingsSection = 'profile' | 'system' | 'sources' | 'playback' | 'tmdb' | 'updates';
+type SettingsSection = 'profile' | 'system' | 'sources' | 'playback' | 'tmdb' | 'mobile' | 'updates';
 type AddSourceSelection = 'cloud' | 'local' | 'webdav' | CloudDriveId;
 type Subpage =
   | { kind: 'add'; selection: AddSourceSelection }
@@ -78,6 +79,7 @@ const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconN
   { id: 'sources', label: '存储源', icon: 'sources' },
   { id: 'playback', label: '播放设置', icon: 'play' },
   { id: 'tmdb', label: '影视元数据', icon: 'movie' },
+  { id: 'mobile', label: '手机同步', icon: 'link' },
   { id: 'updates', label: '关于与更新', icon: 'info' },
 ];
 
@@ -370,6 +372,10 @@ export default function App() {
       if (playActive.current) setPlayer(s);
     });
     const off3 = api.on<{ reason: string }>(IPC.evLibrary, ({ reason }) => {
+      if (reason === 'mobile-playback') {
+        setContinueVersion((v) => v + 1);
+        return;
+      }
       refreshLibrary();
       if (reason === 'source-added') void loadSources();
     });
@@ -1525,7 +1531,7 @@ function SettingsPanel({
     <section className="panel">
       <PageHeading title="设置" icon="settings" />
       <nav className="settings-nav" aria-label="设置分类">
-        {SETTINGS_SECTIONS.filter(({ id }) => !isBrowserPreview || id !== 'tmdb').map(({ id, label, icon }) => (
+        {SETTINGS_SECTIONS.filter(({ id }) => !isBrowserPreview || (id !== 'tmdb' && id !== 'mobile')).map(({ id, label, icon }) => (
           <button key={id} type="button" aria-pressed={section === id} onClick={() => onSection(id)}>
             <Icon name={icon} /> {label}
           </button>
@@ -1686,6 +1692,7 @@ function SettingsPanel({
       </section>
 
       {!isBrowserPreview && section === 'tmdb' ? <TmdbSettings /> : null}
+      {!isBrowserPreview && section === 'mobile' ? <MobileSyncSettings /> : null}
 
       <section className="surface settings-section" id="update-settings" hidden={section !== 'updates'}>
       <div className="section-heading">
