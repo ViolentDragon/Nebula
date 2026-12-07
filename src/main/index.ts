@@ -547,11 +547,11 @@ function createWindow(): void {
     height: 900,
     minWidth: 720,
     minHeight: 560,
-    backgroundColor: '#090c14',
+    backgroundColor: '#10181c',
     show: false,
     autoHideMenuBar: true,
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#090c14', symbolColor: '#bbcbe3', height: 36 },
+    titleBarOverlay: { color: '#10181c', symbolColor: '#c3d4d6', height: 36 },
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,

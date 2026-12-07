@@ -78,12 +78,13 @@ Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 Med
 
 ### 一键打包和发布
 
-在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本从本地和 GitHub 标签计算下一个补丁版本，验证并打包安装版与便携版，再将 Git 未忽略的工作区更改和版本文件提交到当前分支。分支与版本标签会一起推送到 `origin`。推送成功后，脚本等待 GitHub Actions 完成，并核实对应 Release 已发布安装版和便携版。
+在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本计算下一个补丁版本，本地构建并验证 Windows 安装版和便携版，把版本文件及 Git 未忽略的工作区变更提交到当前分支，再一起推送分支和标签。软件包上传到同一个 GitHub Release，逐个校验后公开。遇到上传失败时，重跑可继续发布同一标签。
 
-- `npm run pack` 和 `npm run pack:dir` 默认写入 `release/v版本号/`。`npm run deploy` 默认用该目录下的 `win-unpacked/Nebula.exe` 创建快捷方式。
-- 只生成当前版本的本地程序包可运行 `npm run update -- --package-only`。发布脚本推送成功后清理旧版本目录，并保留 `release/desktop/`。
-- 发布使用已有的 GitHub Git 凭据。首次推送包含工作流文件，需要允许修改 GitHub Actions 工作流的凭据。仓库须启用 Actions，并允许该工作流创建 Release。脚本会输出 Actions 和 Release 的地址。
-- 双击 `update-release.cmd` 时，如果 GitHub 拒绝写入工作流，脚本会打开 Git Credential Manager 的 GitHub 授权页面。确认授权后会自动重试已提交的版本。遇到其他推送错误，排除问题后可重新运行同一脚本。如果 GitHub 构建或上传失败，可重跑该工作流，也可在 Actions 的 Windows Release 中输入已有标签重新发布。
+- 先将已打包的其他平台文件放到 `release/android/`、`release/windows/`、`release/macos/`、`release/linux/` 或 `release/ios/`。也可放在该次发布的 `release/v版本号/` 或其中的平台子目录。不同架构或版本使用不同文件名，应用自己的版本号随安装包保留。
+- `update-release.cmd --list-assets` 可查看当前版本的本地附件，添加 `--tag v0.1.4` 可指定版本。旧版本目录和用于本机运行的 `release/desktop/` 不参与收集。
+- `update-release.cmd --assets-only --tag v0.1.4` 给已发布版本补传其他平台的附件。已经上传且 SHA-256 相同的文件会跳过，同名但内容不同的附件需要用新文件名发布。
+- `update-release.cmd --package-only` 生成当前版本的 Windows 软件包。Windows GitHub Actions 工作流可手动运行，给现有标签构建 Windows 版。
+- 发布使用已有的 HTTPS GitHub Git 凭据，也可通过 `GH_TOKEN` 指定拥有目标仓库内容写入权限的令牌。首次推送工作流文件还需要工作流写入权限。
 
 ### 内置 mpv
 

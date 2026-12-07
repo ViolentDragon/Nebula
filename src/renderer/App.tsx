@@ -687,7 +687,7 @@ export default function App() {
               <Empty icon="continue" title="还没有观看记录" text="开始播放影片后，观看进度会保存在这里。"
                 action={<button className="btn btn--primary" onClick={() => changeNav('all')}>浏览影库 <Icon name="forward" /></button>} />
             ) : (
-              <div className="catalog-grid">{continueList.map(({ item, record }) => (
+              <div className="catalog-grid continue-grid">{continueList.map(({ item, record }) => (
                 <button key={item.id} className="card" data-motion="tilt" data-return-key={"continue:" + item.id}
                   disabled={busy === item.id || Boolean(item.seriesKey && detailPending === item.seriesKey)}
                   onClick={() => openItem(item, record.position)}>
@@ -966,24 +966,26 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
   return (
     <section className="library-view">
       {showHero ? <div className="library-hero" data-motion="parallax">
-        <div className="library-hero__art" aria-hidden="true" />
-        <div className="library-hero__content">
-          <h1>我的影库</h1>
-          <dl className="library-hero__stats">
-            <div><dt>部作品</dt><dd>{loading && !total ? '—' : total.toLocaleString('zh-CN')}</dd></div>
-            <div><dt>个存储源</dt><dd>{sourceCount.toLocaleString('zh-CN')}</dd></div>
-          </dl>
-          <div className="library-hero__actions">
-            {total > 0
-              ? <button className="btn btn--primary" onClick={() => {
-                results.current?.focus({ preventScroll: true });
-                results.current?.scrollIntoView({ block: 'start' });
-              }}>浏览作品 <Icon name="down" /></button>
-              : <button className="btn btn--primary" onClick={sourceCount ? onSources : onAddSource}>
-                <Icon name={sourceCount ? 'sources' : 'plus'} /> {sourceCount ? '管理存储源' : '添加存储源'}
-              </button>}
+        <div className="library-hero__screen">
+          <div className="library-hero__art" aria-hidden="true" />
+          <div className="library-hero__content">
+            <h1>我的影库</h1>
+            <div className="library-hero__actions">
+              {total > 0
+                ? <button className="btn btn--primary" onClick={() => {
+                  results.current?.focus({ preventScroll: true });
+                  results.current?.scrollIntoView({ block: 'start' });
+                }}>浏览作品 <Icon name="down" /></button>
+                : <button className="btn btn--primary" onClick={sourceCount ? onSources : onAddSource}>
+                  <Icon name={sourceCount ? 'sources' : 'plus'} /> {sourceCount ? '管理存储源' : '添加存储源'}
+                </button>}
+            </div>
           </div>
         </div>
+        <dl className="library-hero__stats">
+          <div><dt>部作品</dt><dd>{loading && !total ? '—' : total.toLocaleString('zh-CN')}</dd></div>
+          <div><dt>个存储源</dt><dd>{sourceCount.toLocaleString('zh-CN')}</dd></div>
+        </dl>
       </div> : null}
 
       {!home || !showHero ? <PageHeading
@@ -1528,8 +1530,9 @@ function SettingsPanel({
   const currentExternal = detected?.external.find((d) => d.id === player.externalId);
 
   return (
-    <section className="panel">
+    <section className="panel settings-page">
       <PageHeading title="设置" icon="settings" />
+      <div className="settings-workspace">
       <nav className="settings-nav" aria-label="设置分类">
         {SETTINGS_SECTIONS.filter(({ id }) => !isBrowserPreview || (id !== 'tmdb' && id !== 'mobile')).map(({ id, label, icon }) => (
           <button key={id} type="button" aria-pressed={section === id} onClick={() => onSection(id)}>
@@ -1538,6 +1541,7 @@ function SettingsPanel({
         ))}
       </nav>
 
+      <div className="settings-body">
       {section === 'profile' ? profileSettings : null}
       {section === 'system' ? menuSettings : null}
       {section === 'sources' ? sourceSettings : null}
@@ -1738,7 +1742,8 @@ function SettingsPanel({
         </div>
       ) : null}
       </section>
-
+      </div>
+      </div>
     </section>
   );
 }
@@ -1872,8 +1877,9 @@ function AddSourcePage({
   };
 
   return (
-    <section className="subpage">
+    <section className="subpage setup-page">
       <PageHeading title="添加存储源" icon="sources" description="选择媒体文件所在的位置。" onBack={close} backDisabled={submitting} />
+      <div className="setup-workspace">
         <div className="source-nav" role="group" aria-label="存储源类型">
           {SOURCE_TABS.map((tab) => (
             <button
@@ -1887,6 +1893,7 @@ function AddSourcePage({
             </button>
           ))}
         </div>
+        <div className="setup-body">
         {selection === 'cloud' ? (
           <div className="surface form-surface form-surface--wide">
             <CloudDrivePicker sources={sources} onChoose={setSelection} />
@@ -1907,6 +1914,8 @@ function AddSourcePage({
             />
           </div>
         )}
+        </div>
+      </div>
     </section>
   );
 }

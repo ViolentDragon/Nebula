@@ -1,12 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { collectReleaseAssets, GitHubReleases, windowsExecutables } from './release-assets.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const releaseDir = join(root, 'release');
+const pendingFile = join(releaseDir, '.pending-release.json');
 const gitHubUrl = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
 
 function run(command, args, capture = false) {
@@ -44,28 +45,11 @@ function nextPatch(current, tags) {
   return `${major}.${minor}.${patch + 1n}`;
 }
 
-function windowsExecutables(version, productName) {
-  return [`${productName}-${version}-x64.exe`, `${productName}-${version}-portable.exe`];
-}
-
 function removeVersionOutput(output) {
   if (lstatSync(output).isSymbolicLink() || realpathSync(output) !== output) {
     throw new Error(`无法安全清理 ${output}`);
   }
   rmSync(output, { recursive: true, force: true });
-}
-
-function pruneOldPackages(tag) {
-  if (!existsSync(join(releaseDir, tag))) return;
-  for (const entry of readdirSync(releaseDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === tag || !entry.name.startsWith('v') || !versionParts(entry.name)) continue;
-    try {
-      removeVersionOutput(join(realpathSync(releaseDir), entry.name));
-      console.log(`[update] 已清理旧的本地版本 ${entry.name}。`);
-    } catch (error) {
-      console.warn(`[update] 清理 ${entry.name} 失败：${error.message}`);
-    }
-  }
 }
 
 function packageWindows(version, productName) {
@@ -105,7 +89,7 @@ function workflowPermissionDenied(stderr) {
     && /without\s+(?:the\s+)?[`'"]?workflows?[`'"]?\s+(?:scope|permission)/i.test(stderr);
 }
 
-async function pushRelease(branch, tag, repo, reauthorize) {
+async function pushRelease(branch, tag, reauthorize) {
   const args = ['push', '--atomic', 'origin', `HEAD:refs/heads/${branch}`, `refs/tags/${tag}`];
   try {
     let result = await pushGit(args);
@@ -124,11 +108,10 @@ async function pushRelease(branch, tag, repo, reauthorize) {
     console.error(`[update] ${tag} 已保存在本地。排除推送问题后可重新运行，本次版本会继续推送。`);
     throw error;
   }
-  console.log(`[update] ${tag} 已推送，等待 GitHub Actions 发布。`);
-  console.log(`https://github.com/${repo}/actions/workflows/windows-release.yml`);
+  console.log(`[update] ${tag} 已推送，开始上传本地程序包。`);
 }
 
-function githubReadToken(pushUrl) {
+function githubToken(pushUrl) {
   if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) return process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
   if (!pushUrl.startsWith('https://')) return;
   const result = spawnSync('git', ['credential', 'fill'], {
@@ -142,44 +125,36 @@ function githubReadToken(pushUrl) {
   return /^password=(.+)$/m.exec(result.stdout ?? '')?.[1].trim();
 }
 
-async function waitForGitHubRelease(repo, pushUrl, tag, productName) {
-  const token = githubReadToken(pushUrl);
-  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'Nebula-release' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const api = `https://api.github.com/repos/${repo}`;
-  const query = new URLSearchParams({ event: 'push', head_sha: git('rev-parse', `${tag}^{commit}`), per_page: '1' });
-  const deadline = Date.now() + 35 * 60_000;
-  while (Date.now() < deadline) {
-    const response = await fetch(`${api}/actions/workflows/windows-release.yml/runs?${query}`, {
-      headers, signal: AbortSignal.timeout(15_000),
-    });
-    if (!response.ok) throw new Error(`无法查询 GitHub Actions（HTTP ${response.status}）。`);
-    const { workflow_runs: [workflow] } = await response.json();
-    if (workflow?.status === 'completed') {
-      if (workflow.conclusion !== 'success') throw new Error(`${tag} 的 GitHub Actions 发布失败：${workflow.html_url}`);
-      const result = await fetch(`${api}/releases/tags/${tag}`, { headers, signal: AbortSignal.timeout(15_000) });
-      if (!result.ok) throw new Error(`无法查询 ${tag} 的 GitHub Release（HTTP ${result.status}）。`);
-      const release = await result.json();
-      const expected = windowsExecutables(tag.slice(1), productName);
-      if (release.draft || !expected.every((name) => release.assets.some((asset) => asset.name === name && asset.state === 'uploaded' && asset.size > 0))) {
-        throw new Error(`${tag} 的 GitHub Release 尚未发布完整的 Windows 程序包。`);
-      }
-      console.log(`[update] ${tag} 的 GitHub Release 已发布，安装包和便携版均已上传。`);
-      console.log(release.html_url);
-      return;
-    }
-    await delay(30_000);
-  }
-  throw new Error(`等待 ${tag} 的 GitHub Release 超时，请查看上方的工作流链接。`);
+function printAssets(assets) {
+  for (const { path, size } of assets) console.log(`[update] ${path}（${size} 字节）`);
 }
 
-async function update(pkg, packageOnly, reauthOnWorkflowError) {
-  if (packageOnly) return packageWindows(pkg.version, pkg.productName);
+async function update(pkg, options) {
+  const tag = options.tag ?? `v${pkg.version}`;
+  if (options['package-only']) return packageWindows(pkg.version, pkg.productName);
+  if (options['list-assets']) {
+    const assets = collectReleaseAssets(releaseDir, tag, pkg.productName);
+    if (!assets.length) console.log(`[update] 本地没有找到 ${tag} 的发布附件。`);
+    return printAssets(assets);
+  }
 
   const pushUrl = git('remote', 'get-url', '--push', 'origin');
-  const repo = gitHubUrl.exec(pushUrl)?.[1];
-  const reauthorize = reauthOnWorkflowError && /^https:\/\//i.test(pushUrl);
-  if (!repo) throw new Error('origin 必须指向 github.com 仓库');
+  const originRepo = gitHubUrl.exec(pushUrl)?.[1];
+  if (!originRepo) throw new Error('origin 必须指向 github.com 仓库');
+  const token = githubToken(pushUrl);
+  if (!token) throw new Error('请使用有仓库写入权限的 GitHub 登录凭据，或配置 GH_TOKEN');
+  const github = new GitHubReleases(originRepo, token);
+  const repo = await github.resolveRepository();
+
+  if (options['assets-only']) {
+    const assets = collectReleaseAssets(releaseDir, tag, pkg.productName, { extrasOnly: true });
+    if (!assets.length) throw new Error('没有可补传的平台软件包');
+    printAssets(assets);
+    const published = await github.publish(tag, assets, { assetsOnly: true });
+    console.log(`[update] ${tag} 附件已验证。\n${published.html_url}`);
+    return;
+  }
+
   const branch = git('symbolic-ref', '--short', 'HEAD');
   const branchRef = `refs/heads/${branch}`;
   const remoteRefs = new Map(git('ls-remote', '--refs', 'origin', branchRef, 'refs/tags/*')
@@ -190,21 +165,40 @@ async function update(pkg, packageOnly, reauthOnWorkflowError) {
   const remoteTip = remoteRefs.get(branchRef);
   if (remoteTip) {
     const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', remoteTip, 'HEAD'], { cwd: root, windowsHide: true });
-    if (ancestor.status !== 0) throw new Error(`远端 ${branch} 包含本地尚未合入的提交。请先同步分支。`);
+    if (ancestor.status !== 0) throw new Error(`远端 ${branch} 包含本地尚未合入的提交，请先同步分支`);
   }
+
   const localTags = git('tag', '--list').split('\n').filter(Boolean);
-  const publish = async (tag) => {
-    await pushRelease(branch, tag, repo, reauthorize);
-    pruneOldPackages(tag);
-    await waitForGitHubRelease(repo, pushUrl, tag, pkg.productName);
+  const pending = existsSync(pendingFile) ? JSON.parse(readFileSync(pendingFile, 'utf8')) : null;
+  const localRef = `refs/tags/${tag}`;
+  const publish = async (releaseTag, files) => {
+    printAssets(files);
+    if (!existsSync(pendingFile)) writeFileSync(pendingFile, JSON.stringify({ tag: releaseTag, repo, branch }), { flag: 'wx' });
+    try {
+      const ref = `refs/tags/${releaseTag}`;
+      if (!remoteRefs.has(ref)) {
+        if (git('rev-parse', `${ref}^{commit}`) !== git('rev-parse', 'HEAD')) {
+          throw new Error(`请切换到 ${releaseTag} 所在的发布提交后重试`);
+        }
+        await pushRelease(branch, releaseTag, options['reauth-on-workflow-error'] && /^https:\/\//i.test(pushUrl));
+      } else if (remoteRefs.get(ref) !== git('rev-parse', ref)) {
+        throw new Error(`远端 ${releaseTag} 与本地标签不同`);
+      }
+      const released = await github.publish(releaseTag, files);
+      unlinkSync(pendingFile);
+      console.log(`[update] ${releaseTag} 已发布，${files.length} 个附件已验证。\n${released.html_url}`);
+    } catch (error) {
+      console.error(`[update] ${releaseTag} 已保留，修复问题后重跑可继续发布此版本。`);
+      throw error;
+    }
   };
 
-  const currentTag = `v${pkg.version}`;
-  const currentRef = `refs/tags/${currentTag}`;
-  if (localTags.includes(currentTag) && !remoteRefs.has(currentRef)
-    && git('rev-parse', `${currentRef}^{commit}`) === git('rev-parse', 'HEAD')) {
-    console.log(`[update] 继续发布已提交的 ${currentTag}。`);
-    return publish(currentTag);
+  if (pending || (localTags.includes(tag) && !remoteRefs.has(localRef)
+      && git('rev-parse', `${localRef}^{commit}`) === git('rev-parse', 'HEAD'))) {
+    if (pending && (pending.tag !== tag || pending.repo !== repo || pending.branch !== branch)) throw new Error('待发布版本与当前版本、分支或仓库不一致');
+    if (!localTags.includes(tag)) throw new Error(`待发布的本地标签 ${tag} 不存在`);
+    console.log(`[update] 继续发布已提交的 ${tag}。`);
+    return publish(tag, collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true }));
   }
 
   git('var', 'GIT_AUTHOR_IDENT');
@@ -212,28 +206,39 @@ async function update(pkg, packageOnly, reauthOnWorkflowError) {
   const remoteTags = [...remoteRefs.keys()].filter((ref) => ref.startsWith('refs/tags/'))
     .map((ref) => ref.slice('refs/tags/'.length));
   const version = nextPatch(pkg.version, [...localTags, ...remoteTags]);
-  const tag = `v${version}`;
-  console.log(`[update] 准备发布 ${tag} 到 ${repo} 的 ${branch} 分支`);
+  const nextTag = `v${version}`;
+  console.log(`[update] 准备发布 ${nextTag} 到 ${repo} 的 ${branch} 分支`);
+  collectReleaseAssets(releaseDir, nextTag, pkg.productName);
   run('git', ['status', '--short']);
   packageWindows(version, pkg.productName);
+  const assets = collectReleaseAssets(releaseDir, nextTag, pkg.productName, { requireWindows: true });
   npm('version', version, '--no-git-tag-version', '--ignore-scripts');
   run('git', ['add', '--all']);
-  run('git', ['commit', '-m', `release: ${tag}`]);
-  run('git', ['tag', tag]);
-  await publish(tag);
+  run('git', ['commit', '-m', `release: ${nextTag}`]);
+  run('git', ['tag', nextTag]);
+  await publish(nextTag, assets);
 }
 
 try {
   const { values } = parseArgs({ options: {
     'package-only': { type: 'boolean' },
+    'list-assets': { type: 'boolean' },
+    'assets-only': { type: 'boolean' },
+    tag: { type: 'string' },
     'reauth-on-workflow-error': { type: 'boolean' },
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('npm run update                    增加补丁版本号，打包、推送并确认 GitHub Release');
+    console.log('npm run update                                   打包 Windows，发布所有本地平台软件包');
+    console.log('npm run update -- --list-assets [--tag v0.1.4]    预览本地发布附件');
+    console.log('npm run update -- --assets-only [--tag v0.1.4]    为已发布版本补传平台软件包');
     console.log('npm run update -- --package-only   为当前版本生成 Windows 安装包和便携版');
     console.log('npm run update -- --reauth-on-workflow-error   工作流写入被拒绝时重新授权并重试');
   } else {
+    const modes = ['package-only', 'list-assets', 'assets-only'].filter((key) => values[key]);
+    if (modes.length > 1 || (values.tag && !values['list-assets'] && !values['assets-only'])) {
+      throw new Error('请选择一种模式。--tag 适用于附件预览和补传');
+    }
     if (process.platform !== 'win32') throw new Error('请在 Windows 上运行此脚本');
     if (!process.env.npm_execpath) throw new Error('请通过 npm run update 运行');
     mkdirSync(releaseDir, { recursive: true });
@@ -248,7 +253,7 @@ try {
     try {
       const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
       if (!versionParts(pkg.version)) throw new Error('package.json 版本应为 major.minor.patch');
-      await update(pkg, values['package-only'], values['reauth-on-workflow-error']);
+      await update(pkg, values);
     } finally {
       unlinkSync(lock);
     }
