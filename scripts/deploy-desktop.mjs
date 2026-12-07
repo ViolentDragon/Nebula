@@ -1,5 +1,5 @@
 /**
- * 默认从当前版本目录启动程序。指定 NEBULA_DESKTOP_DIR 时，也可同步到另一个目录。
+ * 默认使用 release/desktop。指定 NEBULA_DESKTOP_DIR 时，也可同步到另一个目录。
  * 用法：node scripts/deploy-desktop.mjs [--shortcut]
  */
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const source = join(root, 'release', `v${version}`, 'win-unpacked');
+const desktop = join(root, 'release', 'desktop');
 const configuredDestination = process.env['NEBULA_DESKTOP_DIR'];
 
 function includesPath(parent, child) {
@@ -45,11 +46,12 @@ foreach ($folder in 'Desktop', 'Programs') {
 }
 
 try {
-  if (!existsSync(join(source, 'Nebula.exe'))) {
-    throw new Error('找不到 ' + join(source, 'Nebula.exe') + '，请先运行 npm run pack');
+  const localDesktop = !configuredDestination && existsSync(join(desktop, 'Nebula.exe')) ? desktop : source;
+  if (!existsSync(join(localDesktop, 'Nebula.exe'))) {
+    throw new Error('找不到 ' + join(localDesktop, 'Nebula.exe') + '，请先运行 npm run pack');
   }
 
-  const from = realpathSync(source);
+  const from = realpathSync(localDesktop);
   const to = configuredDestination ? resolve(configuredDestination) : from;
   if (relative(from, to) !== '') install(from, to);
 

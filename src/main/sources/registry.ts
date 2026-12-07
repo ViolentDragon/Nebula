@@ -1,6 +1,7 @@
-import type { AliyunSourceConfig, SourceKind } from '../../shared/types';
+import type { AliyunSourceConfig, OnlineSourceConfig, SourceKind } from '../../shared/types';
 import type { StorageProvider } from './types';
 import { LocalProvider } from './local';
+import { OnlineVideoProvider, type OnlineStreamInspector } from './online-video';
 import { WebdavProvider } from './webdav';
 import { AliyunProvider } from './aliyun';
 import { decryptSecret } from './secrets';
@@ -8,12 +9,14 @@ import { ProviderError } from './types';
 import type { AliyunToken } from './aliyun-auth';
 
 export interface ProviderHooks {
+  fetchOnline?: typeof fetch;
+  inspectOnlineStream?: OnlineStreamInspector;
   /** 阿里云盘 access_token 轮换后回写持久化，否则下次启动仍用旧 token */
   onAliyunTokenRefreshed?: (sourceId: string, token: AliyunToken) => void;
 }
 
 export function createProvider(
-  source: { id?: string; kind: SourceKind; config: unknown },
+  source: { id?: string; name?: string; kind: SourceKind; config: unknown },
   hooks: ProviderHooks = {},
 ): StorageProvider {
   const cfg = source.config as Record<string, unknown>;
@@ -49,6 +52,9 @@ export function createProvider(
         hooks.onAliyunTokenRefreshed?.(sourceId, next);
       });
     }
+
+    case 'online':
+      return new OnlineVideoProvider(cfg as unknown as OnlineSourceConfig, source.name ?? '在线视频', hooks.fetchOnline ?? fetch, hooks.inspectOnlineStream);
 
     case 'baidu':
       throw new ProviderError(

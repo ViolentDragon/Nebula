@@ -1,0 +1,42 @@
+import builtInSources from './vod-sources.json';
+import type { MediaItem, OnlineVideoSection, SeriesSummary } from './types';
+
+export const VOD_SEARCH_SOURCES = builtInSources as Array<{ id: string; name: string; url: string; anime?: boolean }>;
+
+export interface VodReference {
+  source: string;
+  id: string;
+}
+
+export interface VodSearchHit extends VodReference {
+  sourceName: string;
+  title: string;
+  section: OnlineVideoSection;
+  year: string;
+  status: string;
+}
+
+export interface VodSearchResult {
+  hits: VodSearchHit[];
+  unavailable: number;
+}
+
+export interface VodPlaybackSource {
+  id: string;
+  name: string;
+  resolution?: string;
+}
+
+export type VodQualityProgress =
+  | { phase: 'searching' | 'switching' | 'unavailable' | 'cancelled' }
+  | { phase: 'ready'; sourceId: string; name: string; resolution: string }
+  | { phase: 'upgraded'; name: string; resolution: string };
+
+export interface VodPlaybackSources {
+  currentId: string;
+  choices: VodPlaybackSource[];
+}
+
+export type VodSelection =
+  | { kind: 'item'; item: MediaItem }
+  | { kind: 'series'; summary: SeriesSummary; items: MediaItem[] };

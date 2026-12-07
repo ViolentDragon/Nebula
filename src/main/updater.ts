@@ -13,7 +13,7 @@ import { log } from './logger';
  * 采用匿名请求（未认证 60 次/小时），不把任何 token 放进客户端。
  */
 
-export const UPDATE_REPO = 'ViolentDragon/vdeo';
+export const UPDATE_REPO = 'ViolentDragon/Nebula';
 const API_URL = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
 const TIMEOUT_MS = 15000;
 

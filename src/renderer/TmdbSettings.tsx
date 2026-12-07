@@ -70,7 +70,7 @@ export function TmdbSettings() {
               <input id="tmdb-credential" className="input" type="password" autoComplete="off" spellCheck={false}
                 aria-describedby="tmdb-help" value={credential} onChange={(event) => setCredential(event.target.value)} />
               <small id="tmdb-help">在 <a className="settings-link" href={TMDB_API_SETTINGS} target="_blank" rel="noreferrer">TMDB API 设置</a>申请凭据。
-                扫描后，应用会用片名和年份查询海报、简介和评分。</small>
+                应用会用片名和年份查询海报、简介和评分。</small>
             </div>
             <div className="page-actions page-actions--start">
               <button className="btn btn--primary" type="submit" disabled={!credential.trim()}>

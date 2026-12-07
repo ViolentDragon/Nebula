@@ -47,6 +47,7 @@ public final class MainActivity extends Activity {
     private static final int BORDER = 0xff2f3f5e;
     private final ExecutorService work = Executors.newSingleThreadExecutor();
     private final ExecutorService mediaWork = Executors.newSingleThreadExecutor();
+    private final ExecutorService metadataWork = Executors.newSingleThreadExecutor();
     private final ExecutorService imageWork = Executors.newFixedThreadPool(3);
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final LruCache<String, Bitmap> covers = new LruCache<String, Bitmap>(18 * 1024 * 1024) {
@@ -110,6 +111,7 @@ public final class MainActivity extends Activity {
         work.shutdownNow();
         imageWork.shutdownNow();
         mediaWork.shutdown();
+        metadataWork.shutdownNow();
         super.onDestroy();
     }
 
@@ -342,6 +344,7 @@ public final class MainActivity extends Activity {
         for (String[] item : groups) addChip(tabs, item[1], section.equals(item[0]), () -> {
             section = item[0]; search = ""; genre = ""; catalogPage(0);
         });
+        if (client == phoneLibrary) addChip(tabs, "在线片源", false, () -> sources.online(search));
         if (!section.equals("continue")) {
             EditText box = input("搜索片名、剧名", search);
             LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, -2);
@@ -485,6 +488,14 @@ public final class MainActivity extends Activity {
         return image;
     }
 
+
+    void openOnlineItem(JSONObject item) {
+        client = phoneLibrary;
+        if (item.isNull("seriesKey")) {
+            seasons.clear();
+            play(item);
+        } else detailPage(item);
+    }
 
     private void detailPage(JSONObject item) {
         start("detail");
@@ -639,11 +650,33 @@ public final class MainActivity extends Activity {
         activeEpisode = null;
     }
 
+    void queueMetadata() {
+        if (!phoneLibrary.autoMetadata()) return;
+        metadataWork.submit(() -> {
+            try {
+                if (phoneLibrary.scrapeMetadata(false) > 0) ui.post(this::clearArtwork);
+            } catch (Exception error) {
+                android.util.Log.d("Nebula", "Automatic TMDB scan did not complete");
+            }
+        });
+    }
+
+    java.util.concurrent.Future<?> scrapeMetadata(int ticket, Result<Integer> success, Result<String> failure) {
+        return asyncOn(metadataWork, ticket, () -> phoneLibrary.scrapeMetadata(true), success, failure);
+    }
+
     <T> void async(int ticket, Callable<T> task, Result<T> success, Result<String> failure) {
-        work.execute(() -> {
+        asyncOn(work, ticket, task, success, failure);
+    }
+
+    private <T> java.util.concurrent.Future<?> asyncOn(ExecutorService executor, int ticket, Callable<T> task,
+            Result<T> success, Result<String> failure) {
+        return executor.submit(() -> {
             try {
                 T result = task.call();
                 ui.post(() -> { if (ticket == generation && !isDestroyed()) success.accept(result); });
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
             } catch (Exception error) {
                 String message = error.getMessage() == null ? "暂时无法读取影库" : error.getMessage();
                 ui.post(() -> { if (ticket == generation && !isDestroyed()) failure.accept(message); });

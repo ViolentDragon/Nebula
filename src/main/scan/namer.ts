@@ -1,11 +1,12 @@
 import { seriesKey as makeSeriesKey } from '../db/ids';
-import type { Genre } from '../../shared/types';
+import type { Genre, OnlineVideoSection } from '../../shared/types';
 
 export interface ParseInput {
   /** 完整路径（含目录），用于季号与标题回退 */
   fullPath: string;
   /** 文件名（含扩展名） */
   fileName: string;
+  sectionHint?: OnlineVideoSection;
 }
 
 export interface ParsedMedia {
@@ -52,6 +53,7 @@ const QUALITY_RULES: Array<[RegExp, string]> = [
 
 const RESOLUTION_RULES: Array<[RegExp, string]> = [
   [/\b(2160p|4k|uhd)\b/i, '2160p'],
+  [/\b(1440p|2k|qhd)\b/i, '1440p'],
   [/\b1080p\b/i, '1080p'],
   [/\b720p\b/i, '720p'],
   [/\b480p\b/i, '480p'],
@@ -82,7 +84,7 @@ const AUDIO_CODEC_RULES: Array<[RegExp, string]> = [
 /** 清洗标题时要一并抹掉的杂项标记 */
 const NOISE_RULES: RegExp[] = [
   /\b(19|20)\d{2}\b/,
-  /\b(2160p|1080p|720p|480p|4k|uhd)\b/i,
+  /\b(2160p|1440p|1080p|720p|480p|4k|2k|uhd|qhd)\b/i,
   /\b(remux|blu-?ray|bdrip|bdremux|web-?dl|webrip|hdtv|dvdrip|hdcam|web)\b/i,
   /\b(x265|h\.?265|hevc|x264|h\.?264|avc|av1|vp9|xvid|divx)\b/i,
   /\b(ddp|dd\+|eac3|dd|ac3|truehd|atmos|dts|aac|flac|opus)\s?[0-9.]*\b/i,
@@ -275,7 +277,7 @@ export function parseMediaFile(input: ParseInput): ParsedMedia {
   const fileName = input.fileName || input.fullPath.replace(/\\/g, '/').split('/').pop() || '';
   const base = stripExtension(fileName);
 
-  const isAnimePath = ANIME_PATH_HINTS.test(input.fullPath);
+  const isAnimePath = input.sectionHint === 'anime' || ANIME_PATH_HINTS.test(input.fullPath);
   const bracketPrefix = /^\s*\[[^\]]+\]/.test(base);
   const animeDash = /[-–]\s*\d{1,4}(?:v\d)?\s*(?:\[|\(|$)/.test(base);
   const animeContext = isAnimePath || (bracketPrefix && animeDash);
@@ -317,7 +319,7 @@ export function parseMediaFile(input: ParseInput): ParsedMedia {
     if (gi >= 0) titleSource = titleSource.slice(0, gi);
   }
 
-  const isSeries = episode !== null;
+  const isSeries = episode !== null && input.sectionHint !== 'movie';
   const namedSeason = isSeries ? seasonFromTitle(titleSource) : { title: cleanTitle(titleSource), season: null };
   const season = isSeries ? (ep?.season ?? namedSeason.season ?? dirInfo.season ?? 1) : null;
   let title = namedSeason.title;
@@ -351,12 +353,7 @@ export function parseMediaFile(input: ParseInput): ParsedMedia {
   const rootYear = seriesRoot?.match(YEAR_PATTERN)?.[1];
   if (rootYear) year ??= Number(rootYear);
 
-  let section: 'movie' | 'tv' | 'anime';
-  if (isSeries) {
-    section = animeContext || isAnimePath ? 'anime' : 'tv';
-  } else {
-    section = 'movie';
-  }
+  const section = input.sectionHint ?? (isSeries ? (animeContext ? 'anime' : 'tv') : 'movie');
 
   let confidence = 0.45;
   if (year !== null) confidence += 0.15;

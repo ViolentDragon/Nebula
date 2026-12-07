@@ -1,4 +1,4 @@
-export const DEFAULT_LIBRARY_MENU = ['all', 'movie', 'tv', 'anime', 'music', 'photo', 'continue'] as const;
+export const DEFAULT_LIBRARY_MENU = ['all', 'movie', 'tv', 'anime', 'online', 'music', 'photo', 'favorites', 'continue', 'live'] as const;
 export type LibraryMenuKey = (typeof DEFAULT_LIBRARY_MENU)[number];
 
 export function normalizeLibraryMenuOrder(value: unknown): LibraryMenuKey[] {

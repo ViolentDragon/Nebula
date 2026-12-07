@@ -1,4 +1,10 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, shell } from 'electron';
+import { normalizeLiveUrl } from '../shared/live-streams';
+import { findNativeVodUpgrade, findVodPlaybackRoutes, normalizeOnlineSourceUrl, ONLINE_VIDEO_EXTENSIONS, OnlineVideoProvider, searchVodTitles, vodCatalogUrl, vodSourceName, type VodRouteCandidate } from './sources/online-video';
+import type { VodPlaybackSources, VodQualityProgress, VodReference, VodSelection } from '../shared/vod-search';
+import { importOnlineSources } from './sources/online-import';
+import type { OnlineImportRequest } from '../shared/online-sources';
+import type { ResolvedMedia } from './sources/types';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, Notification, screen, shell } from 'electron';
 import { join, dirname } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -24,6 +30,8 @@ import type {
   VideoSurfaceBounds,
 } from '../shared/types';
 import { createRepository, type Repository } from './db';
+import { createFavorites, sourcesDueForRefresh } from './favorites';
+import { FAVORITE_REFRESH_INTERVAL, type FavoriteAction } from '../shared/favorites';
 import { sourceId as newSourceId } from './db/ids';
 import { checkForUpdate, UPDATE_REPO } from './updater';
 import { createProvider } from './sources/registry';
@@ -41,13 +49,18 @@ import { AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS, VIDEO_EXTS } from './scan/namer'
 import { locateMpv } from './player/locate';
 import { detectExternalPlayers, migrateLegacyCommand, resolveExternalLaunch, splitArgs } from './player/external';
 import { MpvController } from './player/mpv';
+import { bundledAnime4kShader, disposeAnime4kShader } from './player/anime4k';
 import type { PlaybackShortcut } from '../shared/playback-shortcuts';
 import type { WindowsVideoSurface } from './player/windows-video-surface';
 import { captureFirstVisibleFrame } from './player/cover';
+import { inspectVideoStream } from './player/probe';
+import { resolutionLabel, type VideoDimensions } from './sources/stream-quality';
+import { VIDEO_ENHANCEMENT_MODES, type VideoEnhancementMode } from '../shared/types';
 
 let win: BrowserWindow | null = null;
 let startupError: string | undefined;
 let repo: Repository;
+let favorites: ReturnType<typeof createFavorites>;
 let settings: AppSettings;
 let tmdbSync: TmdbSync;
 let mobileSync: MobileSync;
@@ -57,6 +70,23 @@ let controller: MpvController | null = null;
 let videoSurface: WindowsVideoSurface | null = null;
 let videoBounds: VideoSurfaceBounds | null = null;
 let playRequest = 0;
+let pendingVodSwitch: AbortController | undefined;
+interface VodPlaybackSession {
+  request: number;
+  item: MediaItem;
+  reference?: VodReference;
+  currentId: string;
+  routes: VodRouteCandidate[];
+  verifiedRoutes: Map<string, ResolvedMedia>;
+  cancel: AbortController;
+  scrape: AbortController;
+  manualScrape?: boolean;
+  lookup?: Promise<void>;
+  loaded: boolean;
+  quality?: VodQualityProgress;
+}
+
+let vodPlayback: VodPlaybackSession | undefined;
 let playbackWork = Promise.resolve();
 
 function runPlaybackWork<T>(operation: () => Promise<T>): Promise<T> {
@@ -65,6 +95,15 @@ function runPlaybackWork<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 let mpvPath: string | null = null;
+
+async function refreshMpvLocation(): ReturnType<typeof locateMpv> {
+  const configuredPath = settings.mpvPath;
+  const located = await locateMpv(configuredPath);
+  if (configuredPath !== settings.mpvPath) return refreshMpvLocation();
+  mpvPath = located.path;
+  return located;
+}
+
 const scanning = new Map<string, AbortController>();
 const aliyunProviders = new Map<string, StorageProvider>();
 const artworkCache = new Map<string, { expires: number; result: Promise<string | null> }>();
@@ -79,6 +118,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   ignorePatterns: ['$RECYCLE.BIN', 'System Volume Information', '@eaDir', '#recycle', '.Trash'],
   videoExtensions: [...VIDEO_EXTS],
   hardwareDecode: true,
+  autoHdScrape: true,
+  anime4kEnhancement: true,
+  autoMetadataScrape: true,
   cacheDir: '',
 };
 
@@ -218,10 +260,12 @@ async function fetchArtwork(artwork: { url: string; headers: Record<string, stri
 }
 
 /** 统一的 provider 工厂：阿里云盘 token 轮换后必须写回数据库，否则重启即失效 */
-function providerFor(source: StorageSource): ReturnType<typeof createProvider> {
+function providerFor(source: StorageSource, probeMpvPath = mpvPath): ReturnType<typeof createProvider> {
   const cached = aliyunProviders.get(source.id);
   if (cached) return cached;
   const provider = createProvider(source, {
+    fetchOnline: electronFetch,
+    inspectOnlineStream: (media, signal) => probeMpvPath ? inspectVideoStream(probeMpvPath, media, signal) : Promise.resolve(null),
     onAliyunTokenRefreshed: (sourceId, token) => {
       if (aliyunProviders.get(sourceId) !== provider) return;
       const s = repo.getSource(sourceId);
@@ -243,7 +287,7 @@ function providerFor(source: StorageSource): ReturnType<typeof createProvider> {
 
 /* ----------------------------- 扫描 ----------------------------- */
 
-async function runScan(sourceId: string): Promise<ScanSummary> {
+async function runScan(sourceId: string, background = false): Promise<ScanSummary> {
   const source = requireSource(sourceId);
   if (scanning.has(sourceId)) throw new Error('该源正在扫描中');
   if (source.config.scanScope?.mode === 'pending') throw new Error('请先设置该存储源的扫描范围');
@@ -251,7 +295,7 @@ async function runScan(sourceId: string): Promise<ScanSummary> {
   const ac = new AbortController();
   scanning.set(sourceId, ac);
 
-  const onProgress = (p: ScanProgress) => broadcast(IPC.evScan, p);
+  const onProgress = background ? undefined : (p: ScanProgress) => broadcast(IPC.evScan, p);
   log('[scan] 开始', source.name, `(${source.kind})`, 'root=', String((source.config as { root?: unknown }).root ?? ''));
   try {
     const summary = await scanSource({
@@ -259,6 +303,7 @@ async function runScan(sourceId: string): Promise<ScanSummary> {
       provider,
       repo,
       ignorePatterns: settings.ignorePatterns,
+      indexOnly: source.kind === 'online',
       onProgress,
       signal: ac.signal,
     });
@@ -266,6 +311,7 @@ async function runScan(sourceId: string): Promise<ScanSummary> {
     if (summary.found === 0 && !summary.error) {
       log('[scan] 注意：遍历完成但一个媒体文件都没找到——检查网盘目录是否为空、扩展名是否在支持列表内');
     }
+    if (quitting) return summary;
     const current = repo.getSource(sourceId);
     if (current) {
       repo.updateSource({
@@ -276,17 +322,115 @@ async function runScan(sourceId: string): Promise<ScanSummary> {
       });
     }
     broadcast(IPC.evLibrary, { reason: 'scan-done', sourceId, summary });
-    if (current && !summary.error && !ac.signal.aborted) tmdbSync.enqueue(sourceId);
+    if (current && !summary.error && !ac.signal.aborted) {
+      try {
+        const updates = favorites.recordUpdates(sourceId);
+        if (updates.length) {
+          broadcast(IPC.evFavorites, updates);
+          if (win && !win.isFocused() && Notification.isSupported()) {
+            const notification = new Notification({ title: '收藏剧集有更新', body: updates.length === 1
+              ? '《' + updates[0]!.title + '》更新了 ' + updates[0]!.episodes + ' 集'
+              : updates.length + ' 部收藏剧集有更新' });
+            notification.on('click', () => {
+              if (win && !win.isDestroyed()) {
+                if (win.isMinimized()) win.restore();
+                win.focus();
+              }
+            });
+            notification.show();
+          }
+        }
+      } catch (error) { log('[favorites] 更新提醒失败', sourceId, error); }
+      if (settings.autoMetadataScrape) tmdbSync.enqueue(sourceId);
+    }
     return summary;
   } finally {
     scanning.delete(sourceId);
   }
 }
 
+let quitting = false;
+let refreshingSources = false;
+const refreshFailures = new Map<string, number>();
+const onlineIndexes = new Set<string>();
+let importingOnlineSources = false;
+
+async function scanOnlineImports(ids: readonly string[]): Promise<void> {
+  ids.forEach((id) => onlineIndexes.add(id));
+  if (importingOnlineSources) return;
+  importingOnlineSources = true;
+  try {
+    while (!quitting) {
+      const id = onlineIndexes.values().next().value;
+      if (id === undefined) break;
+      onlineIndexes.delete(id);
+      if (scanning.has(id) || !repo.getSource(id)?.enabled) continue;
+      try { await runScan(id); }
+      catch (error) { log('[online] 批量扫描失败', id, error); }
+    }
+  } finally {
+    importingOnlineSources = false;
+  }
+}
+
+async function refreshLibrarySources(): Promise<void> {
+  if (quitting || refreshingSources || scanning.size || importingOnlineSources) return;
+  refreshingSources = true;
+  try {
+    const now = Date.now();
+    const sources = sourcesDueForRefresh(repo.listSources(), favorites.sourceIds(), now);
+    for (const source of sources) {
+      if (quitting || scanning.size || importingOnlineSources) return;
+      if (!repo.getSource(source.id)?.enabled || (refreshFailures.get(source.id) ?? 0) > now - FAVORITE_REFRESH_INTERVAL) continue;
+      try {
+        await runScan(source.id, true);
+        refreshFailures.delete(source.id);
+      } catch (error) {
+        refreshFailures.set(source.id, Date.now());
+        log('[refresh] 刷新失败', source.name, error);
+      }
+    }
+  } catch (error) { log('[refresh] 无法检查片源更新', error); }
+  finally { refreshingSources = false; }
+}
+
+async function openVodTitle(reference: VodReference, title: string): Promise<VodSelection> {
+  const url = vodCatalogUrl(reference);
+  if (typeof title !== 'string' || !title.trim() || title.length > 200) throw new Error('在线作品标题无效');
+  const existing = repo.listSources().find((entry) => entry.config.kind === 'online' && entry.config.vod && entry.config.url === url);
+  if (existing?.enabled === false) throw new Error('此在线片源已停用，请先在存储源中启用');
+  const source: StorageSource = existing ?? {
+    id: newSourceId(), name: title, kind: 'online',
+    config: { kind: 'online', url, vod: reference, scanScope: { mode: 'all' } },
+    enabled: true, lastScanAt: null, lastScanCount: 0, lastError: null, createdAt: Date.now(),
+  };
+  if (!existing) repo.insertSource(source);
+
+  try {
+    if (!scanning.has(source.id) && Date.now() - (source.lastScanAt ?? 0) > 30_000) {
+      const summary = await runScan(source.id);
+      if (summary.error && !existing) throw new Error(summary.error);
+    }
+    const items = repo.browse({ sourceId: source.id, group: 'item', limit: 5000, sort: 'episode', order: 'asc' }).items;
+    const first = items[0];
+    if (!first) throw new Error(scanning.has(source.id) ? '片源正在读取，请稍候重试' : '该片源暂无可播放的分集');
+    if (!first.seriesKey) return { kind: 'item', item: first };
+    const summary = repo.browse({ sourceId: source.id, group: 'series', limit: 1 }).series[0];
+    if (!summary) throw new Error('未能读取剧集信息');
+    return { kind: 'series', summary, items };
+  } catch (error) {
+    if (!existing && !scanning.has(source.id)) {
+      repo.deleteSource(source.id);
+      broadcast(IPC.evLibrary, { reason: 'scan-done', sourceId: source.id });
+    }
+    throw error;
+  }
+}
+
 /* ----------------------------- 播放 ----------------------------- */
 
 function isVideo(item: MediaItem): boolean {
-  return VIDEO_EXTS.has(item.ext);
+  return VIDEO_EXTS.has(item.ext) || ONLINE_VIDEO_EXTENSIONS.has(item.ext);
 }
 
 async function findSubtitles(
@@ -294,6 +438,7 @@ async function findSubtitles(
   item: MediaItem,
   sourceKind: SourceKind,
 ): Promise<string[]> {
+  if (sourceKind === 'online') return [];
   const local = sourceKind === 'local';
   const stem = item.name.replace(/\.[^.]+$/, '');
   const wanted = new Set<string>();
@@ -329,7 +474,7 @@ let saveTimer: NodeJS.Timeout | null = null;
 
 function savePlaybackProgress(): void {
   const state = controller?.getState();
-  if (!state?.itemId || state.duration <= 0) return;
+  if (!state?.itemId || state.itemId.startsWith('live:') || state.duration <= 0) return;
   const item = repo.getItem(state.itemId);
   if (!item) return;
   repo.savePlayback({
@@ -356,6 +501,25 @@ function syncVideoSurface(state = controller?.getState()): void {
   } else {
     videoSurface?.hide();
   }
+}
+
+function trackFullscreenPointer(window: BrowserWindow): () => void {
+  // The native mpv child window receives mouse movement over the video.
+  const initial = screen.getCursorScreenPoint();
+  let moved = false;
+  let previousDistance: number | null = null;
+  const timer = setInterval(() => {
+    const { x, y } = screen.getCursorScreenPoint();
+    moved ||= x !== initial.x || y !== initial.y;
+    const bounds = window.getContentBounds();
+    const bottom = bounds.y + bounds.height;
+    const inside = x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bottom;
+    const distance = moved && inside && window.isFocused() ? bottom - y : null;
+    if (distance === previousDistance) return;
+    previousDistance = distance;
+    if (!window.webContents.isDestroyed()) window.webContents.send(IPC.evPlaybackPointer, distance);
+  }, 50);
+  return () => clearInterval(timer);
 }
 
 async function runPlayerCommand(payload: { command: string; value?: number | string }): Promise<{ handled: boolean }> {
@@ -388,7 +552,27 @@ async function runPlayerCommand(payload: { command: string; value?: number | str
       await controller.setAudio(Number(payload.value ?? 0));
       break;
     case 'subtitle':
-      await controller.setSubtitle(Number(payload.value ?? 0));
+      await controller.setSubtitle(payload.value === 'no' ? 'no' : Number(payload.value ?? 0));
+      break;
+    case 'loop-start':
+      return { handled: await controller.setLoopStart(Number(payload.value)) };
+    case 'loop-end':
+      return { handled: await controller.setLoopEnd(Number(payload.value)) };
+    case 'loop-clear':
+      await controller.clearLoop();
+      break;
+    case 'frame-back':
+    case 'frame-next':
+      await controller.stepFrame(payload.command === 'frame-next');
+      break;
+    case 'video-enhancement': {
+      const mode = VIDEO_ENHANCEMENT_MODES.find((value) => value === payload.value);
+      if (!mode || !await controller.setVideoEnhancement(mode)) return { handled: false };
+      break;
+    }
+    case 'video-fill':
+      if (payload.value !== 'fit' && payload.value !== 'fill') return { handled: false };
+      await controller.fillFrame(payload.value === 'fill');
       break;
     case 'fullscreen':
     case 'exit-fullscreen': {
@@ -423,21 +607,50 @@ async function ensureController(): Promise<MpvController> {
   const c = new MpvController({
     mpvPath,
     hardwareDecode: settings.hardwareDecode,
+    anime4kShader: bundledAnime4kShader,
+    autoEnhancement: () => {
+      if (!win) return '2k';
+      const display = screen.getDisplayMatching(win.getBounds());
+      const longSide = Math.max(display.size.width, display.size.height) * display.scaleFactor;
+      return longSide >= 3840 ? '4k' : '2k';
+    },
     wid: videoSurface?.wid,
     extraArgs: splitArgs(settings.player?.builtinArgs ?? ''),
   });
+  let savedDimensions = '';
   c.on('state', (state: PlayerState) => {
     if (controller !== c) return;
+    const session = vodPlaybackFor(state);
+    const sourceSize = state.videoEnhancement?.source;
+    if (session && state.itemId && sourceSize && !pendingVodSwitch && session.quality?.phase !== 'switching' &&
+        session.currentId === 'original') {
+      const key = state.itemId + ':' + sourceSize.width + 'x' + sourceSize.height;
+      if (key !== savedDimensions) {
+        savedDimensions = key;
+        repo.updateItemMeta(state.itemId, { ...sourceSize, resolution: resolutionLabel(sourceSize) });
+        broadcast(IPC.evLibrary, { reason: 'video-dimensions' });
+      }
+    }
     syncVideoSurface(state);
-    broadcast(IPC.evPlayer, state);
-    scheduleSaveProgress();
+    if (session && session.currentId === 'original' && sourceSize && !pendingVodSwitch) {
+      session.routes[0]!.resolution = resolutionLabel(sourceSize);
+    }
+    if (settings.autoHdScrape && session && state.duration > 0 && sourceSize && !session.quality && !pendingVodSwitch &&
+        !session.scrape.signal.aborted && state.status === 'playing' && resolutionLabel(sourceSize) !== '4K') {
+      startVodScrape(session, c, sourceSize);
+    }
+    sendPlayerState(state);
+    if (!state.itemId?.startsWith('live:')) scheduleSaveProgress();
   });
-  c.on('finished', () => scheduleSaveProgress());
+  c.on('finished', (itemId: string | null) => {
+    if (!itemId?.startsWith('live:')) scheduleSaveProgress();
+  });
   c.on('shortcut', (shortcut: Pick<PlaybackShortcut, 'command' | 'value'>) => {
     if (controller !== c || !videoBounds) return;
     void runPlayerCommand(shortcut);
   });
   controller = c;
+  if (win?.isFullScreen()) c.setEmbeddedFullscreen(true);
   return c;
 }
 
@@ -447,21 +660,33 @@ const CANCELLED_PLAY: PlayResult = { mode: 'cancelled', message: '' };
 async function playWithBuiltin(
   provider: StorageProvider,
   item: MediaItem,
-  sourceKind: SourceKind,
-  resolved: { url: string; headers: Record<string, string> },
+  source: StorageSource,
+  resolved: ResolvedMedia,
   startAt: number,
   request: number,
 ): Promise<PlayResult> {
-  const subtitles = await findSubtitles(provider, item, sourceKind);
+  const subtitles = await findSubtitles(provider, item, source.kind);
   return runPlaybackWork(async () => {
     if (request !== playRequest) return CANCELLED_PLAY;
     const current = await ensureController();
     if (request !== playRequest) return CANCELLED_PLAY;
     savePlaybackProgress();
+    const config = source.config;
+    const videoEnhancement: VideoEnhancementMode = '1080p';
+    if (config.kind === 'online') {
+      vodPlayback = {
+        request, item, reference: config.vod, currentId: 'original',
+        routes: [{ id: 'original', name: vodSourceName(config.vod) ?? '影库原片源', paths: [item.path], confirmedEdition: true }],
+        verifiedRoutes: new Map(), cancel: new AbortController(), scrape: new AbortController(), loaded: false,
+      };
+    }
     await current.play({
       itemId: item.id,
       url: resolved.url,
       headers: resolved.headers,
+      hlsBitrate: resolved.hlsBitrate,
+      videoEnhancement,
+      anime4k: config.kind === 'online' && item.section === 'anime' && settings.anime4kEnhancement,
       title: item.seriesTitle ? [item.seriesTitle, fmtEpisode(item)].filter(Boolean).join(' ') : item.title,
       startAt,
       subtitles,
@@ -491,7 +716,166 @@ async function playWithExternal(
   return `已交给外部播放器：${plan.launch.cmd}`;
 }
 
-async function handlePlay(itemId: string): Promise<PlayResult> {
+function requireOnlinePlayback(itemId: string) {
+  const current = controller;
+  const state = current?.getState();
+  if (!current || !state || state.itemId !== itemId || (state.status !== 'playing' && state.status !== 'paused')) {
+    throw new Error('请在在线播放中切换片源');
+  }
+  const session = vodPlaybackFor(state);
+  if (!session) throw new Error('当前视频没有在线备用片源');
+  return { current, session };
+}
+
+function vodPlaybackFor(state: PlayerState): VodPlaybackSession | undefined {
+  return vodPlayback?.request === playRequest && vodPlayback.item.id === state.itemId ? vodPlayback : undefined;
+}
+
+function sendPlayerState(state: PlayerState): void {
+  const session = vodPlaybackFor(state);
+  broadcast(IPC.evPlayer, session ? { ...state, vodSourceId: session.currentId, vodQuality: session.quality } : state);
+}
+
+function cancelVodPlayback(): void {
+  pendingVodSwitch?.abort();
+  vodPlayback?.cancel.abort();
+  vodPlayback?.scrape.abort();
+  vodPlayback = undefined;
+}
+
+function loadVodRoutes(session: VodPlaybackSession, refresh = false): Promise<void> {
+  if (session.lookup) return session.lookup;
+  if (session.loaded && !refresh) return Promise.resolve();
+  const signal = AbortSignal.any([session.cancel.signal, AbortSignal.timeout(6500)]);
+  session.lookup = findVodPlaybackRoutes(session.item, session.reference, electronFetch, signal).then((alternates) => {
+    session.cancel.signal.throwIfAborted();
+    const [primary] = session.routes;
+    const previous = new Map(session.routes.map((route) => [route.id, route]));
+    const updated: VodRouteCandidate[] = alternates.map((route) => ({ ...route, resolution: previous.get(route.id)?.resolution }));
+    for (const route of previous.values()) {
+      if (route !== primary && (route.id === session.currentId || session.verifiedRoutes.has(route.id)) &&
+          !updated.some(({ id }) => id === route.id)) updated.push(route);
+    }
+    session.routes = [primary!, ...updated];
+    session.loaded = true;
+  }).finally(() => { session.lookup = undefined; });
+  return session.lookup;
+}
+
+function getVodProvider(item: MediaItem, current: MpvController): OnlineVideoProvider {
+  const provider = providerFor(requireSource(item.sourceId), current.getState().mpvPath);
+  if (!(provider instanceof OnlineVideoProvider)) throw new Error('当前播放器无法核验备用线路');
+  return provider;
+}
+
+function startVodScrape(session: VodPlaybackSession, current: MpvController, original: VideoDimensions, manual = false): void {
+  session.scrape = new AbortController();
+  session.manualScrape = manual;
+  session.quality = { phase: 'searching' };
+  void discoverVodQuality(session, current, original, session.scrape.signal, manual);
+}
+
+function cancelVodScrape(session: VodPlaybackSession, current: MpvController): boolean {
+  if (session.quality?.phase !== 'searching') return false;
+  session.scrape.abort();
+  session.quality = { phase: 'cancelled' };
+  sendPlayerState(current.getState());
+  return true;
+}
+
+async function discoverVodQuality(
+  session: VodPlaybackSession,
+  current: MpvController,
+  original: VideoDimensions,
+  signal: AbortSignal,
+  refresh: boolean,
+): Promise<void> {
+  try {
+    await loadVodRoutes(session, refresh);
+    signal.throwIfAborted();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+    const [primary] = session.routes;
+    const candidates = session.routes.filter(({ id }) => id !== 'original' && id !== session.currentId);
+    const originalVariant = primary?.paths.some((path) => /\.m3u8\/?(?:[?#]|$)/i.test(path));
+    if (primary && originalVariant && session.currentId !== 'original:hd' && !candidates.some(({ id }) => id === 'original:hd')) {
+      candidates.push({ ...primary, id: 'original:hd', name: primary.name + ' · 高清档' });
+    }
+    const upgrade = await findNativeVodUpgrade(candidates, getVodProvider(session.item, current), original, deadline);
+    const state = current.getState();
+    if (!upgrade || signal.aborted || controller !== current || vodPlaybackFor(state) !== session ||
+        (state.status !== 'playing' && state.status !== 'paused')) return;
+    const resolution = resolutionLabel(upgrade.dimensions);
+    const route = session.routes.find(({ id }) => id === upgrade.route.id) ?? upgrade.route;
+    route.resolution = resolution;
+    if (!session.routes.includes(route)) session.routes.push(route);
+    session.verifiedRoutes.set(route.id, upgrade.media);
+    session.quality = { phase: 'ready', sourceId: route.id, name: route.name, resolution };
+  } catch (error) {
+    if (!signal.aborted) log('[online] 高清线路核验未完成', error);
+  } finally {
+    if (!signal.aborted && controller === current && vodPlaybackFor(current.getState()) === session) {
+      if (session.quality?.phase === 'searching') session.quality = { phase: 'unavailable' };
+      sendPlayerState(current.getState());
+    }
+  }
+}
+
+async function listVodPlaybackSources(itemId: string, refresh = false): Promise<VodPlaybackSources> {
+  const { current, session } = requireOnlinePlayback(itemId);
+  await loadVodRoutes(session, refresh);
+  if (controller !== current || vodPlaybackFor(current.getState()) !== session) throw new Error('当前播放已更改');
+  return { currentId: session.currentId, choices: session.routes.map(({ id, name, resolution }) => ({ id, name, resolution })) };
+}
+
+async function switchVodPlaybackSource(itemId: string, sourceId: string): Promise<{ currentId: string }> {
+  const { current, session } = requireOnlinePlayback(itemId);
+  const route = session.routes.find(({ id }) => id === sourceId);
+  if (!route) throw new Error('该片源已不在当前分集列表中');
+  if (route.id === session.currentId) return { currentId: route.id };
+  if (session.quality?.phase === 'switching') throw new Error('正在切换高清线路，请稍候');
+
+  session.scrape.abort();
+  const previousQuality = session.quality;
+  pendingVodSwitch?.abort();
+  const cancel = new AbortController();
+  pendingVodSwitch = cancel;
+  session.quality = { phase: 'switching' };
+  sendPlayerState(current.getState());
+  const verified = session.verifiedRoutes.get(route.id);
+  try {
+    const provider = getVodProvider(session.item, current);
+    const resolved = verified ?? await provider.resolvePlayableRoute(route.paths, AbortSignal.any([cancel.signal, AbortSignal.timeout(20_000)]));
+    cancel.signal.throwIfAborted();
+    if (!resolved) throw new Error(route.name + '暂无可播放的本集线路');
+    return await runPlaybackWork(async () => {
+      cancel.signal.throwIfAborted();
+      if (controller !== current || vodPlaybackFor(current.getState()) !== session) throw new Error('当前播放已更改');
+      savePlaybackProgress();
+      await current.replaceSource(resolved, cancel.signal);
+      cancel.signal.throwIfAborted();
+      session.currentId = route.id;
+      session.quality = route.resolution ? { phase: 'upgraded', name: route.name, resolution: route.resolution } : undefined;
+      sendPlayerState(current.getState());
+      return { currentId: route.id };
+    });
+  } catch (error) {
+    if (controller === current && vodPlaybackFor(current.getState()) === session && pendingVodSwitch === cancel) {
+      if (verified) {
+        session.verifiedRoutes.delete(route.id);
+        route.resolution = undefined;
+      }
+      session.quality = previousQuality?.phase === 'searching' ? { phase: 'cancelled' }
+        : previousQuality?.phase === 'ready' && previousQuality.sourceId === route.id ? { phase: 'unavailable' } : previousQuality;
+      sendPlayerState(current.getState());
+    }
+    throw error;
+  } finally {
+    if (pendingVodSwitch === cancel) pendingVodSwitch = undefined;
+  }
+}
+
+async function handlePlay(itemId: string, restart = false): Promise<PlayResult> {
+  cancelVodPlayback();
   const request = ++playRequest;
   const item = requireItem(itemId);
   const source = requireSource(item.sourceId);
@@ -499,7 +883,7 @@ async function handlePlay(itemId: string): Promise<PlayResult> {
   const resolved = await provider.resolvePlayUrl(item.path);
   if (request !== playRequest) return CANCELLED_PLAY;
   const record = repo.getPlayback(item.id);
-  const startAt = record && !record.finished && record.position > 5 ? record.position : 0;
+  const startAt = !restart && record && !record.finished && record.position > 5 ? record.position : 0;
 
   const engine = settings.player?.engine ?? 'auto';
 
@@ -517,7 +901,7 @@ async function handlePlay(itemId: string): Promise<PlayResult> {
         '播放方式设为「仅内置 mpv」，但没找到 mpv。请在设置里指定 mpv.exe 路径，或把播放方式改成「外部播放器」/「自动」。',
       );
     }
-    return playWithBuiltin(provider, item, source.kind, resolved, startAt, request);
+    return playWithBuiltin(provider, item, source, resolved, startAt, request);
   }
 
   if (engine === 'external') {
@@ -526,9 +910,30 @@ async function handlePlay(itemId: string): Promise<PlayResult> {
 
   // auto：内置优先，不可用再回落外部
   if (mpvPath) {
-    return playWithBuiltin(provider, item, source.kind, resolved, startAt, request);
+    return playWithBuiltin(provider, item, source, resolved, startAt, request);
   }
   return { mode: 'external', message: `未找到 mpv，${await playWithExternal(item, resolved, startAt)}` };
+}
+
+async function handleLive(payload: { id: string; name: string; url: string }): Promise<PlayResult> {
+  const url = normalizeLiveUrl(payload?.url);
+  if (!url || typeof payload?.id !== 'string' || !/^live:[a-f0-9-]{36}$/i.test(payload.id)) {
+    throw new Error('请输入有效的 HTTP 或 HTTPS 直播直链。');
+  }
+  const title = typeof payload.name === 'string' ? payload.name.trim().slice(0, 80) : '';
+  cancelVodPlayback();
+  const request = ++playRequest;
+  return runPlaybackWork(async () => {
+    if (request !== playRequest) return CANCELLED_PLAY;
+    const current = await ensureController();
+    if (request !== playRequest) return CANCELLED_PLAY;
+    savePlaybackProgress();
+    await current.play({
+      itemId: payload.id, url, title: title || new URL(url).hostname,
+      headers: {}, startAt: 0, subtitles: [], live: true,
+    });
+    return request === playRequest ? { mode: 'mpv', message: '' } : CANCELLED_PLAY;
+  });
 }
 
 function fmtEpisode(item: MediaItem): string {
@@ -565,8 +970,18 @@ function createWindow(): void {
     win?.show();
     log('[window] ready-to-show');
   });
-  win.on('enter-full-screen', () => controller?.setEmbeddedFullscreen(true));
-  win.on('leave-full-screen', () => controller?.setEmbeddedFullscreen(false));
+  const playbackWindow = win;
+  let stopTrackingPointer: (() => void) | undefined;
+  win.on('enter-full-screen', () => {
+    controller?.setEmbeddedFullscreen(true);
+    stopTrackingPointer?.();
+    if (videoSurface) stopTrackingPointer = trackFullscreenPointer(playbackWindow);
+  });
+  win.on('leave-full-screen', () => {
+    stopTrackingPointer?.();
+    stopTrackingPointer = undefined;
+    controller?.setEmbeddedFullscreen(false);
+  });
   win.webContents.on('did-start-navigation', (details) => {
     if (!details.isMainFrame || details.isSameDocument) return;
     videoBounds = null;
@@ -577,6 +992,8 @@ function createWindow(): void {
     videoSurface?.hide();
   });
   win.on('closed', () => {
+    stopTrackingPointer?.();
+    cancelVodPlayback();
     log('[window] closed');
     win = null;
     videoBounds = null;
@@ -721,14 +1138,21 @@ function registerIpc(): void {
   handle(IPC.settingsUpdate, async (patch: Partial<AppSettings>) => {
     if (Object.hasOwn(patch, TMDB_CREDENTIAL_KEY)) throw new Error('请在 TMDB 设置中更新凭据。');
     if (Object.hasOwn(patch, USER_PROFILE_KEY)) throw new Error('请在个人信息中更新资料。');
+    for (const value of [patch.autoHdScrape, patch.autoMetadataScrape, patch.anime4kEnhancement]) {
+      if (value !== undefined && typeof value !== 'boolean') throw new Error('自动刮削设置无效');
+    }
     settings = { ...settings, ...patch };
     for (const [k, v] of Object.entries(patch)) repo.setSetting(k, v);
+    if (patch.autoHdScrape === false && controller && vodPlayback && !vodPlayback.manualScrape) {
+      cancelVodScrape(vodPlayback, controller);
+    }
     if (patch.mpvPath !== undefined || patch.hardwareDecode !== undefined || patch.player !== undefined) {
-      const located = await locateMpv(settings.mpvPath);
-      mpvPath = located.path;
+      await refreshMpvLocation();
       // mpv 路径、硬解或内置参数变化后旧进程参数已失效，销毁让下次播放按新配置重建
       if (videoSurface && win?.isFullScreen()) win.setFullScreen(false);
       videoSurface?.hide();
+      cancelVodPlayback();
+      ++playRequest;
       await controller?.stop();
       controller = null;
     }
@@ -759,23 +1183,17 @@ function registerIpc(): void {
   });
   handle(IPC.tmdbSyncCancel, () => tmdbSync.cancel());
 
-  handle(IPC.mpvLocate, async () => {
-    const located = await locateMpv(settings.mpvPath);
-    mpvPath = located.path;
-    return located;
-  });
+  handle(IPC.mpvLocate, refreshMpvLocation);
 
   handle(IPC.playersDetect, async () => {
-    const mpv = await locateMpv(settings.mpvPath);
-    mpvPath = mpv.path;
+    const mpv = await refreshMpvLocation();
     return { mpv, external: detectExternalPlayers(), player: settings.player };
   });
 
   // 只做「能否解析到可执行文件」的校验，不真的开播放器：测试按钮不应该弹窗
   handle(IPC.playersTest, async () => {
     const engine = settings.player?.engine ?? 'auto';
-    const mpv = await locateMpv(settings.mpvPath);
-    mpvPath = mpv.path;
+    const mpv = await refreshMpvLocation();
     if (engine === 'builtin' || (engine === 'auto' && mpv.path)) {
       return mpv.path
         ? { ok: true, message: `内置 mpv 可用：${mpv.path}` }
@@ -807,7 +1225,7 @@ function registerIpc(): void {
     const url = payload?.url;
     if (!url) throw new Error('没有可打开的发布页地址');
     // 只允许打开本仓库的发布页，避免被拼成任意外链
-    if (!url.startsWith(`https://github.com/${UPDATE_REPO}`)) {
+    if (!url.startsWith(`https://github.com/${UPDATE_REPO}/releases/`)) {
       throw new Error(`拒绝打开非本项目地址：${url}`);
     }
     await shell.openExternal(url);
@@ -819,8 +1237,22 @@ function registerIpc(): void {
 
   handle(IPC.sourcesList, () => repo.listSources());
 
+  handle(IPC.onlineSourcesImport, (payload: OnlineImportRequest) => {
+    if (!payload || !['github', 'links'].includes(payload.mode)) throw new Error('导入来源无效');
+    const result = importOnlineSources(repo, payload);
+    if (result.scanIds.length) void scanOnlineImports(result.scanIds);
+    return { added: result.added, skipped: result.skipped };
+  });
+
   handle(IPC.sourcesCreate, async (payload: { kind: SourceKind; name: string; config: SourceConfig }) => {
-    const config: SourceConfig = { ...payload.config, scanScope: { mode: 'pending' } };
+    if (payload.kind !== payload.config.kind) throw new Error('片源类型与配置不一致');
+    const config: SourceConfig = { ...payload.config, scanScope: { mode: payload.kind === 'online' ? 'all' : 'pending' } };
+    if (config.kind === 'online') {
+      config.url = normalizeOnlineSourceUrl(config.url);
+      const duplicate = repo.listSources().some((source) => source.config.kind === 'online'
+        && source.config.url === config.url && source.config.query === config.query);
+      if (duplicate) throw new Error('这个在线片源已在存储源列表中');
+    }
     if (config.kind === 'webdav') config.password = encryptSecret(config.password);
     const source: StorageSource = {
       id: newSourceId(),
@@ -881,7 +1313,7 @@ function registerIpc(): void {
     const scope = await validateScanScope(source, providerFor(source), payload.scope);
     if (scanning.has(payload.sourceId)) throw new Error('请先结束该源正在进行的扫描');
     const current = requireSource(payload.sourceId);
-    const location = (config: SourceConfig) => config.kind === 'local' ? config.roots : config.root;
+    const location = (config: SourceConfig) => config.kind === 'local' ? config.roots : config.kind === 'online' ? config.url : config.root;
     if (current.config.kind !== source.config.kind ||
         JSON.stringify(location(current.config)) !== JSON.stringify(location(source.config)) ||
         JSON.stringify(current.config.scanScope) !== JSON.stringify(source.config.scanScope)) {
@@ -898,6 +1330,7 @@ function registerIpc(): void {
       : repo.listSources().filter((s) => s.enabled && s.config.scanScope?.mode !== 'pending').map((s) => s.id);
     const summaries: ScanSummary[] = [];
     for (const id of targets) {
+      if (!payload.sourceId && scanning.has(id)) continue;
       summaries.push(await runScan(id));
     }
     return summaries;
@@ -910,8 +1343,17 @@ function registerIpc(): void {
     return { cancelled: true };
   });
 
+  handle(IPC.onlineVodSearch, (payload: { keyword: string }) => searchVodTitles(payload?.keyword, electronFetch));
+  handle(IPC.onlineVodOpen, (payload: VodReference & { title: string }) => {
+    return openVodTitle({ source: payload?.source, id: payload?.id }, payload?.title);
+  });
+
+  handle(IPC.favoritesList, () => favorites.list());
+  handle(IPC.favoritesApply, (action: FavoriteAction) => favorites.apply(action));
+  handle(IPC.favoritesOpen, (payload: { workKey: string }) => favorites.select(payload?.workKey));
+
   handle(IPC.libraryBrowse, (q: BrowseQuery) => repo.browse(q ?? {}));
-  handle(IPC.librarySeries, (payload: { key: string }) => repo.getSeries(payload.key));
+  handle(IPC.librarySeries, (payload: { key: string; onlineOnly?: boolean }) => repo.getSeries(payload.key, payload.onlineOnly));
   handle(IPC.librarySections, () => repo.sectionCounts());
   handle(IPC.libraryContinue, (payload: { limit?: number }) => repo.continueWatching(payload?.limit ?? 12));
   handle(IPC.libraryItem, (payload: { id: string }) => repo.getItem(payload.id));
@@ -931,11 +1373,34 @@ function registerIpc(): void {
     syncVideoSurface();
   });
 
-  handle(IPC.playItem, (payload: { itemId: string }) => handlePlay(payload.itemId));
+  handle(IPC.playItem, (payload: { itemId: string; restart?: boolean }) => handlePlay(payload.itemId, payload.restart === true));
+
+  handle(IPC.playVodSources, (payload: { itemId: string; refresh?: boolean }) =>
+    listVodPlaybackSources(payload?.itemId, payload?.refresh === true));
+  handle(IPC.playVodSwitch, (payload: { itemId: string; sourceId: string }) =>
+    switchVodPlaybackSource(payload?.itemId, payload?.sourceId));
+  handle(IPC.playVodScrape, (payload: { itemId: string }) => {
+    const { current, session } = requireOnlinePlayback(payload?.itemId);
+    if (pendingVodSwitch || session.quality?.phase === 'searching' || session.quality?.phase === 'switching') {
+      throw new Error('当前正在处理片源，请稍候');
+    }
+    const state = current.getState();
+    const source = state.videoEnhancement?.source;
+    if (!source || state.duration <= 0) throw new Error('请等待播放器读取视频画质');
+    startVodScrape(session, current, source, true);
+    sendPlayerState(state);
+    return { started: true };
+  });
+  handle(IPC.playVodCancelScrape, (payload: { itemId: string }) => {
+    const { current, session } = requireOnlinePlayback(payload?.itemId);
+    return { cancelled: cancelVodScrape(session, current) };
+  });
 
   handle(IPC.playCommand, runPlayerCommand);
+  handle(IPC.playLive, handleLive);
 
   handle(IPC.playStop, async () => {
+    cancelVodPlayback();
     ++playRequest;
     videoBounds = null;
     videoSurface?.hide();
@@ -954,6 +1419,8 @@ async function bootstrap(): Promise<void> {
   const userData = app.getPath('userData');
   mkdirSync(userData, { recursive: true });
   repo = createRepository(join(userData, 'nebula.db'));
+  favorites = createFavorites(repo);
+  repo.scheduleOnlineQualityRefresh();
   settings = loadSettings();
   const storedTmdbCredential = repo.getSetting(TMDB_CREDENTIAL_KEY);
   if (typeof storedTmdbCredential === 'string') tmdbCredential = decryptSecret(storedTmdbCredential);
@@ -963,8 +1430,7 @@ async function bootstrap(): Promise<void> {
   });
   mkdirSync(settings.cacheDir, { recursive: true });
 
-  const located = await locateMpv(settings.mpvPath);
-  mpvPath = located.path;
+  const located = await refreshMpvLocation();
   log('[nebula] mpv:', located.message);
 
   mobileSync = new MobileSync({ repo, providerFor: (id) => providerFor(requireSource(id)), artwork: libraryArtwork, isVideo,
@@ -973,6 +1439,8 @@ async function bootstrap(): Promise<void> {
   void mobileSync.resume();
   registerIpc();
   createWindow();
+  void refreshLibrarySources();
+  setInterval(() => void refreshLibrarySources(), 60_000).unref();
   log('[nebula] bootstrap 完成');
 }
 
@@ -1030,8 +1498,12 @@ process.on('unhandledRejection', (reason) => {
 });
 
 app.on('before-quit', () => {
+  quitting = true;
+  cancelVodPlayback();
+  for (const scan of scanning.values()) scan.abort();
   mobileSync?.dispose();
   tmdbSync?.cancel();
   controller?.dispose();
+  disposeAnime4kShader();
   repo?.close();
 });

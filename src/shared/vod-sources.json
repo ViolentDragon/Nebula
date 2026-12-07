@@ -1,0 +1,33 @@
+[
+  {
+    "id": "360",
+    "name": "360 新",
+    "url": "https://360zy.com/api.php/provide/vod"
+  },
+  {
+    "id": "modu",
+    "name": "魔都动漫",
+    "url": "https://caiji.moduapi.cc/api.php/provide/vod",
+    "anime": true
+  },
+  {
+    "id": "jinying",
+    "name": "金鹰",
+    "url": "https://jyzyapi.com/provide/vod/from/jinyingm3u8/"
+  },
+  {
+    "id": "hongniu",
+    "name": "红牛",
+    "url": "https://www.hongniuzy2.com/api.php/provide/vod/"
+  },
+  {
+    "id": "ikun",
+    "name": "iKun",
+    "url": "https://ikunzyapi.com/api.php/provide/vod"
+  },
+  {
+    "id": "ruyi",
+    "name": "如意",
+    "url": "https://cj.rycjapi.com/api.php/provide/vod"
+  }
+]

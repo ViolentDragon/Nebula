@@ -65,7 +65,7 @@ test('搜索聚合为作品，并能用中英文找回数字开头的电影', as
 
     const legacy = openDatabase(dbFile);
     try {
-      legacy.exec('DROP VIEW library_items; DROP TABLE tmdb_metadata; ALTER TABLE items DROP COLUMN search_alias; PRAGMA user_version = 3');
+      legacy.exec('DROP VIEW library_items; DROP TABLE favorites; DROP TABLE favorite_groups; DROP TABLE tmdb_metadata; ALTER TABLE items DROP COLUMN search_alias; PRAGMA user_version = 3');
       legacy.prepare("UPDATE items SET section = 'tv', title = '三傻大闹宝莱坞', series_title = title, season = 1, episode = 3, series_key = ? WHERE id = ?")
         .run(oldKey, movieId);
       legacy.prepare("INSERT INTO work_genres (work_key, genres) VALUES (?, ?)").run('series:' + oldKey, '["喜剧"]');

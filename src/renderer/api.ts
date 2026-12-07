@@ -14,6 +14,9 @@ function createBrowserApi(): Window['nebula'] {
     ignorePatterns: [],
     videoExtensions: [],
     hardwareDecode: true,
+    autoHdScrape: true,
+    anime4kEnhancement: true,
+    autoMetadataScrape: true,
     cacheDir: '',
   };
   const unavailable = '此操作请在星云影库桌面版完成。';

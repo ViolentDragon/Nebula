@@ -1,3 +1,4 @@
+import { resolutionLabel } from '../sources/stream-quality';
 import { parseMediaFile, seriesFolderTitle, VIDEO_EXTS, AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS } from './namer';
 import type { RemoteEntry, StorageProvider } from '../sources/types';
 import type { Repository } from '../db/index';
@@ -23,6 +24,7 @@ export interface ScanOptions {
   ignorePatterns: string[];
   maxEntries?: number;
   maxDepth?: number;
+  indexOnly?: boolean;
   onProgress?: (p: ScanProgress) => void;
   onItemBatch?: (batch: MediaItem[]) => void;
   signal?: AbortSignal;
@@ -71,11 +73,12 @@ function makeItem(
   now: number,
 ): MediaItem | null {
   const ext = extOf(entry.name);
-  const section = classify(ext);
+  const online = entry.onlineVideo;
+  const section = online ? 'movie' : classify(ext);
   if (!section) return null;
 
   if (section === 'movie') {
-    const parsed = parseMediaFile({ fullPath: displayPath, fileName: entry.name });
+    const parsed = parseMediaFile({ fullPath: displayPath, fileName: entry.name, sectionHint: online?.section });
     return {
       id: itemId(sourceId, entry.path),
       sourceId,
@@ -94,21 +97,21 @@ function makeItem(
       seriesKey: parsed.seriesKey,
       seriesTitle: parsed.seriesTitle,
       genres: parsed.genres,
-      resolution: parsed.resolution,
-      quality: parsed.quality,
+      resolution: online ? null : parsed.resolution,
+      quality: online ? '在线' : parsed.quality,
       videoCodec: parsed.videoCodec,
       audioCodec: parsed.audioCodec,
       releaseGroup: parsed.releaseGroup,
       confidence: parsed.confidence,
-      poster: null,
+      poster: online?.poster ?? null,
       posterItemId: findPoster(sourceId, parsed.seriesTitle ?? parsed.title, artwork),
       backdrop: null,
-      overview: null,
+      overview: online?.overview ?? null,
       rating: null,
-      durationSec: null,
+      durationSec: online?.durationSec ?? null,
       width: null,
       height: null,
-      addedAt: now,
+      addedAt: online && entry.mtime > 0 ? Math.min(entry.mtime, now) : now,
       updatedAt: now,
       missing: false,
     };
@@ -187,8 +190,8 @@ export async function scanSource(opts: ScanOptions): Promise<ScanSummary> {
   };
 
   emit({ phase: 'listing' });
-  // 阿里云盘的目录读取可能在扫描中途失败，完整遍历后再标记消失的媒体。
-  const preserveOnFailure = source.config.kind === 'aliyun' || source.config.scanScope?.mode === 'custom';
+  // 远端目录可能读取失败，完整遍历后再标记消失的媒体。
+  const preserveOnFailure = source.config.kind === 'aliyun' || source.config.kind === 'online' || source.config.scanScope?.mode === 'custom';
   const seenItemIds = preserveOnFailure ? new Set<string>() : null;
   if (!seenItemIds) repo.beginScan(source.id);
 
@@ -203,13 +206,33 @@ export async function scanSource(opts: ScanOptions): Promise<ScanSummary> {
   let error: string | null = null;
   let listingError: string | null = null;
 
-  const flush = () => {
+  const probeVideo = provider.probeVideo?.bind(provider);
+  const probeSignal = signal ?? new AbortController().signal;
+  const flush = async () => {
     if (batch.length === 0) return;
-    const res = repo.upsertItems(batch);
+    const items = batch.splice(0);
+    if (probeVideo && !probeSignal.aborted) {
+      const previous = new Map(repo.getItemsByIds(items.map(({ id }) => id)).map((item) => [item.id, item]));
+      for (let index = 0; index < items.length && !probeSignal.aborted; index += 6) {
+        await Promise.all(items.slice(index, index + 6).map(async (item) => {
+          const cached = previous.get(item.id);
+          const known = cached?.mtime === item.mtime && cached.width && cached.height
+            ? { width: cached.width, height: cached.height } : null;
+          const needsInspection = !opts.indexOnly && (item.ext === 'm3u8' || !known);
+          const dimensions = (needsInspection ? await probeVideo(item.path, probeSignal) : known) ?? known;
+          if (dimensions) {
+            item.width = dimensions.width;
+            item.height = dimensions.height;
+            item.resolution = resolutionLabel(dimensions);
+          }
+        }));
+      }
+    }
+    if (probeVideo && probeSignal.aborted) return;
+    const res = repo.upsertItems(items);
     added += res.added;
     updated += res.updated;
-    opts.onItemBatch?.(batch);
-    batch.length = 0;
+    opts.onItemBatch?.(items);
   };
 
   try {
@@ -219,7 +242,7 @@ export async function scanSource(opts: ScanOptions): Promise<ScanSummary> {
       const listings = await Promise.all(
         chunk.map(async (dir) => {
           try {
-            return { dir, entries: await provider.list(dir.path) };
+            return { dir, entries: await provider.list(dir.path, signal) };
           } catch (err) {
             // 单个子目录失败不应中断整源扫描；记录下来继续
             const message = `跳过 ${dir.path}：${err instanceof Error ? err.message : String(err)}`;
@@ -266,9 +289,10 @@ export async function scanSource(opts: ScanOptions): Promise<ScanSummary> {
             found += 1;
             seenItemIds?.add(item.id);
             batch.push(item);
-            if (batch.length >= 200) {
+            if (batch.length >= (probeVideo && !opts.indexOnly ? 18 : 200)) {
               emit({ phase: 'saving', found, scanned });
-              flush();
+              await flush();
+              check();
             }
           }
         }
@@ -279,11 +303,12 @@ export async function scanSource(opts: ScanOptions): Promise<ScanSummary> {
 
     emit({ phase: 'saving', found, scanned });
     if (seenItemIds && listingError) throw new Error(listingError);
-    flush();
+    await flush();
+    check();
     if (seenItemIds) repo.finishScan(source.id, seenItemIds);
     emit({ phase: 'done', finishedAt: Date.now(), found, scanned, message: null });
   } catch (err) {
-    flush();
+    await flush();
     const cancelled = err instanceof Error && err.name === 'AbortError';
     error = cancelled ? null : err instanceof Error ? err.message : String(err);
     emit({

@@ -6,6 +6,7 @@ const shared = {
   target: 'node22',
   format: 'cjs',
   external: ['electron', 'koffi'],
+  loader: { '.glsl': 'text' },
   sourcemap: true,
   logLevel: 'warning',
   define: {

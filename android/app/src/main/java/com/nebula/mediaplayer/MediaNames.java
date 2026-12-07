@@ -30,6 +30,12 @@ final class MediaNames {
         this.year=year; this.season=season; this.episode=episode; this.episodeEnd=episodeEnd;
     }
 
+    static MediaNames online(OnlineCatalog.Hit hit, OnlineCatalog.Episode episode) {
+        String series = episode.episode >= 0 ? hit.section + ":" + key(hit.title) : null;
+        String work = series == null ? hit.section + ":" + key(hit.title) + "#" + hit.year : series;
+        return new MediaNames(hit.title, hit.section, series, work, hit.year, episode.season, episode.episode, -1);
+    }
+
     static boolean video(String name) {
         int dot=name.lastIndexOf('.');
         return dot>=0 && VIDEO.contains(name.substring(dot+1).toLowerCase(Locale.ROOT));

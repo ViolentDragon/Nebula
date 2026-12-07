@@ -1,6 +1,6 @@
 /** SQLite DDL — 迁移通过 PRAGMA user_version 递增执行 */
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const DDL_V1 = `
 CREATE TABLE IF NOT EXISTS sources (
@@ -110,4 +110,21 @@ CREATE VIEW library_items AS
          CASE WHEN series_key IS NULL THEN COALESCE(year, tmdb_year)
            ELSE COALESCE(tmdb_year, year) END AS display_year
   FROM items LEFT JOIN tmdb_metadata ON tmdb_work_key = (${WORK_KEY});
+`;
+
+export const DDL_V6 = `
+CREATE TABLE favorite_groups (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE
+);
+
+CREATE TABLE favorites (
+  work_key TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  group_id TEXT REFERENCES favorite_groups(id) ON DELETE SET NULL,
+  seen_episodes TEXT NOT NULL DEFAULT '[]',
+  unread INTEGER NOT NULL DEFAULT 0,
+  added_at INTEGER NOT NULL,
+  updated_at INTEGER
+);
 `;

@@ -46,6 +46,16 @@ Copy-Item -LiteralPath $appSource -Destination $src -Recurse
 $manifestPath = Join-Path $src 'AndroidManifest.xml'
 $manifest = (Get-Content -LiteralPath $manifestPath -Raw).Replace('<manifest ', '<manifest package="com.nebula.mediaplayer" ')
 [IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
+$assets = Join-Path $work 'assets'
+New-Item -ItemType Directory -Path $assets -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $root 'src\shared\vod-sources.json') -Destination $assets
+$shaderSource = Join-Path $root 'src\main\player\anime4k'
+Get-ChildItem -LiteralPath $shaderSource -Filter '*.glsl' -File | Copy-Item -Destination $assets
+Copy-Item -LiteralPath (Join-Path $shaderSource 'LICENSE.txt') -Destination (Join-Path $assets 'Anime4K-LICENSE.txt')
+$gradle = Get-Content -LiteralPath (Join-Path $android 'app\build.gradle') -Raw
+$versionCode = [regex]::Match($gradle, '(?m)^\s*versionCode (\d+)').Groups[1].Value
+$versionName = [regex]::Match($gradle, "(?m)^\s*versionName '([^']+)'").Groups[1].Value
+if (!$versionCode -or !$versionName) { throw '无法读取 Android 版本' }
 $resources = Join-Path $work 'resources.zip'
 $unsigned = Join-Path $work 'unsigned.apk'
 $program = Join-Path $work 'classes.jar'
@@ -54,13 +64,18 @@ $signed = Join-Path $work 'Nebula-Android.apk'
 
 Invoke-Tool $aapt @('compile','--dir',(Join-Path $src 'res'),'-o',$resources)
 Invoke-Tool $aapt @('link','-I',$androidJar,'--manifest',(Join-Path $src 'AndroidManifest.xml'),
-  '--min-sdk-version','23','--target-sdk-version','34','--version-code','2','--version-name','0.2.0',
+  '--min-sdk-version','23','--target-sdk-version','34','--version-code',$versionCode,'--version-name',$versionName,'-A',$assets,
   '--java',$generated,'--auto-add-overlay','-R',$resources,'-o',$unsigned)
 $sources = @((Get-ChildItem -LiteralPath (Join-Path $src 'java'),$generated -Filter '*.java' -File -Recurse).FullName)
 Invoke-Tool $javac (@('--release','8','-encoding','UTF-8','-cp',"$androidJar;$zxing",'-d',$classes) + $sources)
 Invoke-Tool $jar @('cf',$program,'-C',$classes,'.')
 Invoke-Tool $java @('-cp',$r8,'com.android.tools.r8.D8','--lib',$androidJar,'--min-api','23','--output',$dex,$program,$zxing)
 Invoke-Tool $jar @('uf',$unsigned,'-C',$dex,'classes.dex')
+$archiveEntries = & $jar tf $unsigned
+if ($LASTEXITCODE -ne 0) { throw '无法读取 APK 内容' }
+foreach ($asset in 'vod-sources.json','Anime4K_Restore_CNN_Soft_S.glsl','Anime4K_Upscale_CNN_x2_S.glsl','Anime4K-LICENSE.txt') {
+  if ($archiveEntries -cnotcontains "assets/$asset") { throw "APK 缺少资源 $asset" }
+}
 
 if (!(Test-Path -LiteralPath $keystore)) {
   Invoke-Tool $keytool @('-genkeypair','-storetype','PKCS12','-keystore',$keystore,
@@ -102,5 +117,12 @@ public class SignNebula {
 '@ | Set-Content -LiteralPath $signer -Encoding ascii
 Invoke-Tool $java @('--class-path',$apksig,$signer,$unsigned,$signed,$keystore)
 Invoke-Tool $aapt @('dump','badging',$signed)
-Copy-Item -LiteralPath $signed -Destination (Join-Path $release 'Nebula-Android.apk') -Force
-Get-Item -LiteralPath (Join-Path $release 'Nebula-Android.apk')
+$destination = Join-Path $release 'Nebula-Android.apk'
+$staged = Join-Path $release ('Nebula-Android-' + [guid]::NewGuid().ToString('N') + '.apk')
+Copy-Item -LiteralPath $signed -Destination $staged
+try {
+  Move-Item -LiteralPath $staged -Destination $destination -Force
+} finally {
+  if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
+}
+Get-Item -LiteralPath $destination

@@ -21,13 +21,14 @@ export const SECTION_LABEL: Record<LibrarySection, string> = {
 };
 
 /** 存储源类型 */
-export type SourceKind = 'local' | 'webdav' | 'aliyun' | 'baidu';
+export type SourceKind = 'local' | 'webdav' | 'aliyun' | 'baidu' | 'online';
 
 export const SOURCE_KIND_LABEL: Record<SourceKind, string> = {
   local: '本地磁盘',
   webdav: 'WebDAV',
   aliyun: '阿里云盘',
   baidu: '百度网盘',
+  online: '在线片源',
 };
 
 export interface LocalSourceConfig {
@@ -79,7 +80,20 @@ export type ScanScope =
   | { mode: 'all' }
   | { mode: 'custom'; folders: ScanFolderRef[][] };
 
-export type SourceConfig = (LocalSourceConfig | WebdavSourceConfig | AliyunSourceConfig | BaiduSourceConfig) & {
+export type OnlineVideoSection = Extract<LibrarySection, 'movie' | 'tv' | 'anime'>;
+export type OnlineCatalogCategory = 'all' | 'animation' | OnlineVideoSection;
+
+export interface OnlineSourceConfig {
+  kind: 'online';
+  url: string;
+  section?: OnlineVideoSection;
+  vodOnly?: boolean;
+  vod?: import('./vod-search').VodReference;
+  /** MediathekViewWeb 片库检索词，普通 M3U 不填。 */
+  query?: string;
+}
+
+export type SourceConfig = (LocalSourceConfig | WebdavSourceConfig | AliyunSourceConfig | BaiduSourceConfig | OnlineSourceConfig) & {
   scanScope?: ScanScope;
 };
 
@@ -99,6 +113,7 @@ export interface StorageSource {
 export interface MediaItem {
   /** 稳定 id：sha1(sourceId + ':' + path) 前 16 位 */
   id: string;
+  workKey?: string;
   sourceId: string;
   /** provider 内部路径（本地为绝对路径，webdav 为远端路径） */
   path: string;
@@ -171,6 +186,9 @@ export type SortField = 'added' | 'title' | 'year' | 'rating' | 'episode';
 
 export interface BrowseQuery {
   section?: LibrarySection;
+  workKey?: string;
+  /** 按在线片源分类，省略时浏览全影库。 */
+  onlineCategory?: OnlineCatalogCategory;
   sourceId?: string;
   search?: string;
   sort?: SortField;
@@ -203,6 +221,19 @@ export interface VideoSurfaceBounds {
   scale: number;
 }
 
+export const VIDEO_ENHANCEMENT_MODES = ['1080p', '2k', '4k', 'auto', 'off'] as const;
+export type VideoEnhancementMode = typeof VIDEO_ENHANCEMENT_MODES[number];
+
+export type VideoEnhancementEngine = 'anime4k' | 'standard';
+
+export interface VideoEnhancementState {
+  mode: VideoEnhancementMode;
+  engine?: VideoEnhancementEngine;
+  source: { width: number; height: number } | null;
+  output: { width: number; height: number } | null;
+  error?: string;
+}
+
 export interface PlaybackTarget {
   itemId: string;
   /** 已解析可直接交给播放器的地址（本地路径 / http(s) 直链） */
@@ -214,6 +245,10 @@ export interface PlaybackTarget {
   startAt: number;
   /** 同目录字幕绝对/远端路径 */
   subtitles: string[];
+  hlsBitrate?: number;
+  videoEnhancement?: VideoEnhancementMode;
+  anime4k?: boolean;
+  live?: boolean;
 }
 
 export type PlayerStatus = 'idle' | 'resolving' | 'loading' | 'playing' | 'paused' | 'ended' | 'error';
@@ -239,6 +274,18 @@ export interface PlayerState {
   tracks: TrackInfo[];
   activeAudioId: number | null;
   activeSubId: number | null;
+  chapters: PlaybackChapter[];
+  loopStart: number | null;
+  loopEnd: number | null;
+  fillVideo: boolean;
+  videoEnhancement?: VideoEnhancementState;
+  vodSourceId?: string;
+  vodQuality?: import('./vod-search').VodQualityProgress;
+}
+
+export interface PlaybackChapter {
+  start: number;
+  title: string;
 }
 
 export interface TrackInfo {
@@ -339,6 +386,9 @@ export interface AppSettings {
   /** 视频扩展名白名单 */
   videoExtensions: string[];
   hardwareDecode: boolean;
+  autoHdScrape: boolean;
+  anime4kEnhancement: boolean;
+  autoMetadataScrape: boolean;
   cacheDir: string;
 }
 

@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { extname, join } from 'node:path';
 import { BROWSER_SOURCE_PATH, isBrowserSourceChannel, type BrowserSourceChannel } from '../shared/browser';
 import { IPC } from '../shared/ipc-contract';
+import { ONLINE_CATALOG_LABELS } from '../shared/online-sources';
 import { GENRES, SECTION_LABEL, type BrowseQuery, type Genre, type LibrarySection, type MediaItem, type ScanScope, type StorageSource } from '../shared/types';
 import type { Repository } from './db';
 import { loadLibraryMenuOrder, saveLibraryMenuOrder } from './library-menu';
@@ -35,9 +36,11 @@ function publicMedia(item: MediaItem): MediaItem {
 }
 
 function libraryQuery(payload: Record<string, unknown>): BrowseQuery {
-  const { section, search, sort, order, limit, offset, genre, group } = payload;
+  const { section, search, sort, order, limit, offset, genre, group, onlineCategory } = payload;
   return {
     section: typeof section === 'string' && Object.hasOwn(SECTION_LABEL, section) ? section as LibrarySection : undefined,
+    onlineCategory: typeof onlineCategory === 'string' && Object.hasOwn(ONLINE_CATALOG_LABELS, onlineCategory)
+      ? onlineCategory as BrowseQuery['onlineCategory'] : undefined,
     search: typeof search === 'string' ? search.slice(0, 256) : undefined,
     sort: sort === 'title' || sort === 'year' || sort === 'rating' ? sort : 'added',
     order: order === 'asc' ? 'asc' : 'desc',
@@ -119,7 +122,7 @@ export async function startBrowserServer(repo: Repository, rendererDir: string, 
       }
       case IPC.librarySeries: {
         if (typeof payload['key'] !== 'string') throw new BrowserInputError('剧集标识无效');
-        const result = repo.getSeries(payload['key']);
+        const result = repo.getSeries(payload['key'], payload['onlineOnly'] === true);
         return result ? { ...result, items: result.items.map(publicMedia) } : null;
       }
     }

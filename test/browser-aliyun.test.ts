@@ -156,6 +156,9 @@ test('浏览器扫码确认后只保存一次存储源，响应隐藏令牌', as
     const detail = await call<{ items: MediaItem[] }>(IPC.librarySeries, { key: show.series.key });
     assert.equal(detail.items.length, 2);
     assert.ok(detail.items.every((item) => item.path === ''));
+    const online = await call<BrowseResult>(IPC.libraryBrowse, { onlineCategory: 'all', group: 'catalog' });
+    assert.equal(online.total, 0);
+    assert.equal(await call(IPC.librarySeries, { key: show.series.key, onlineOnly: true }), null);
     const films = await call<BrowseResult>(IPC.libraryBrowse, { search: '3 Idiots', section: 'movie' });
     assert.equal(films.items[0]?.title, '3 Idiots');
     assert.equal(films.items[0]?.path, '');

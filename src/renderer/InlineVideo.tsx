@@ -42,12 +42,12 @@ export function InlineVideo({ player, opening, error, onRetry }: {
   }, [ready]);
 
   return (
-    <section className="inline-player" aria-label="视频画面">
+    <section className="inline-player" data-ready={ready} aria-label="视频画面">
       <div className="inline-player__viewport" ref={viewport}>
         {error ? <div className="inline-player__message">
           <p role="alert">{error}</p>
           <button className="btn btn--ghost" onClick={onRetry}>重试播放</button>
-        </div> : ready ? null : <div className="inline-player__message" role="status">
+        </div> : ready ? null : <div className="inline-player__message" role="status" data-ended={player?.status === 'ended' && !opening}>
           {player?.status === 'ended' && !opening ? '播放已结束' : '正在打开视频…'}
         </div>}
       </div>

@@ -25,14 +25,18 @@ import java.util.Set;
 final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient {
     interface OnScan { void update(int folders,int videos,String path); }
     final AliyunCloud cloud;
+    final OnlineCatalog online;
+    final PhoneMetadata metadata;
     private final SharedPreferences preferences;
     private final Context context;
 
     StandaloneLibrary(Context context) {
-        super(context.getApplicationContext(),"nebula-mobile.db",null,1);
+        super(context.getApplicationContext(),"nebula-mobile.db",null,2);
         this.context=context.getApplicationContext();
         preferences=this.context.getSharedPreferences("mobile-library",Context.MODE_PRIVATE);
         cloud=new AliyunCloud(this.context);
+        online=new OnlineCatalog(this.context);
+        metadata=new PhoneMetadata(this.context);
     }
 
     @Override public void onCreate(SQLiteDatabase db) {
@@ -40,9 +44,16 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
         db.execSQL("CREATE INDEX media_work ON media(work, season, episode, quality)");
         db.execSQL("CREATE INDEX media_section ON media(section,updated)");
         db.execSQL("CREATE TABLE progress(id TEXT PRIMARY KEY,position REAL NOT NULL,duration REAL NOT NULL,finished INTEGER NOT NULL,updated INTEGER NOT NULL)");
+        createMetadataTable(db);
     }
 
-    @Override public void onUpgrade(SQLiteDatabase db,int previous,int latest) { }
+    @Override public void onUpgrade(SQLiteDatabase db,int previous,int latest) {
+        if (previous < 2) createMetadataTable(db);
+    }
+
+    private static void createMetadataTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE tmdb_media(work TEXT PRIMARY KEY,data TEXT,checked INTEGER NOT NULL)");
+    }
 
     List<AliyunCloud.Folder> roots() throws Exception {
         JSONArray data=new JSONArray(preferences.getString("aliyun-roots","[]"));
@@ -97,7 +108,7 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
             case "/v1/play": {
                 JSONObject media=item(queryValue(route,"id"));
                 if(media==null)throw new IOException("该文件已经移出手机影库");
-                JSONObject target=media.has("uri")
+                JSONObject target=media.has("onlineUrl") ? new JSONObject().put("url",media.getString("onlineUrl")) : media.has("uri")
                         ? new JSONObject().put("url",media.getString("uri"))
                         : cloud.play(media.getString("drive"),media.getString("file"),queryValue(route,"preview").equals("1"));
                 double position=0;
@@ -344,6 +355,86 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
         if(folders>10_000)throw new IOException("目录较大，请缩小扫描范围");
     }
 
+    JSONObject importOnline(OnlineCatalog.Hit hit) throws Exception {
+        String source = "online:" + hit.provider.id + ":" + hit.id;
+        OnlineCatalog.Hit detail = online.detail(hit);
+        List<ContentValues> rows = new ArrayList<>();
+        JSONObject first = null;
+        for (OnlineCatalog.Episode episode : OnlineCatalog.episodes(detail).values()) {
+            List<String> urls = new ArrayList<>(episode.urls);
+            if (urls.isEmpty()) continue;
+            String id = source + ":" + episode.season + ":" + episode.episode;
+            JSONObject data = new JSONObject().put("onlineUrl", urls.get(0))
+                    .put("vodAlternatives", new JSONArray(urls.subList(1, urls.size())))
+                    .put("vodSource", hit.provider.id).put("vodName", hit.provider.name)
+                    .put("vodTitle", detail.title).put("overview", OnlineCatalog.text(detail.record, "vod_content", 1200));
+            String poster = detail.record.optString("vod_pic");
+            if (OnlineCatalog.https(poster)) data.put("poster", poster);
+            rows.add(row(id, source, MediaNames.online(detail, episode), detail.title, "", data));
+            if (first == null) first = data;
+        }
+        if (first == null) throw new IOException("该片源暂无可播放的视频");
+        replace(source, rows);
+        return item(first.getString("id"));
+    }
+
+    boolean autoHdScrape() { return preferences.getBoolean("auto-hd-scrape", true); }
+    void setAutoHdScrape(boolean value) { preferences.edit().putBoolean("auto-hd-scrape", value).apply(); }
+    boolean anime4kEnhancement() { return preferences.getBoolean("anime4k-enhancement", true); }
+    void setAnime4kEnhancement(boolean value) { preferences.edit().putBoolean("anime4k-enhancement", value).apply(); }
+
+    boolean autoMetadata() { return preferences.getBoolean("auto-metadata", true); }
+    void setAutoMetadata(boolean value) { preferences.edit().putBoolean("auto-metadata", value).apply(); }
+
+    int scrapeMetadata(boolean manual) throws Exception {
+        String token = metadata.credential();
+        if (token.isEmpty()) {
+            if (manual) throw new IOException("请先配置 TMDB");
+            return 0;
+        }
+        if (!manual && !autoMetadata()) return 0;
+        Map<String, JSONObject> works = new LinkedHashMap<>();
+        long retryBefore = manual ? System.currentTimeMillis() : System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000;
+        String sql = "SELECT media.work,media.data FROM media LEFT JOIN tmdb_media ON tmdb_media.work=media.work"
+                + " WHERE tmdb_media.work IS NULL OR (tmdb_media.data IS NULL AND tmdb_media.checked < ?)"
+                + " GROUP BY media.work ORDER BY MAX(media.updated) DESC";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{String.valueOf(retryBefore)})) {
+            while (cursor.moveToNext()) works.put(cursor.getString(0), new JSONObject(cursor.getString(1)));
+        }
+        int count = 0;
+        for (Map.Entry<String, JSONObject> work : works.entrySet()) {
+            if (Thread.interrupted()) throw new InterruptedException();
+            JSONObject found = metadata.lookup(token, work.getValue());
+            if (Thread.interrupted()) throw new InterruptedException();
+            saveMetadata(work.getKey(), found);
+            if (found != null) count++;
+            if (works.size() > 1) Thread.sleep(250);
+        }
+        return count;
+    }
+
+    private void saveMetadata(String key, JSONObject data) throws Exception {
+        ContentValues lookup = new ContentValues();
+        lookup.put("work", key);
+        lookup.put("checked", System.currentTimeMillis());
+        if (data == null) lookup.putNull("data"); else lookup.put("data", data.toString());
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.insertWithOnConflict("tmdb_media", null, lookup, SQLiteDatabase.CONFLICT_REPLACE);
+            if (data != null) try (Cursor rows = db.rawQuery("SELECT id,data FROM media WHERE work=?", new String[]{key})) {
+                while (rows.moveToNext()) {
+                    JSONObject item = new JSONObject(rows.getString(1));
+                    PhoneMetadata.apply(item, data);
+                    ContentValues patch = new ContentValues();
+                    patch.put("data", item.toString());
+                    db.update("media", patch, "id=?", new String[]{rows.getString(0)});
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
     private static ContentValues row(String id,String source,MediaNames name,String file,String path,JSONObject data)throws Exception {
         JSONArray genres=new JSONArray();
         StringBuilder genreIndex=new StringBuilder("|");
@@ -377,12 +468,21 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
         return row;
     }
 
-    private void replace(String type,List<ContentValues> videos){
+    private void replace(String type,List<ContentValues> videos) throws Exception {
         SQLiteDatabase db=getWritableDatabase();
         db.beginTransaction();
         try{
             db.delete("media","type = ?",new String[]{type});
-            for(ContentValues video:videos)db.insertWithOnConflict("media",null,video,SQLiteDatabase.CONFLICT_REPLACE);
+            for (ContentValues video : videos) {
+                try (Cursor match = db.rawQuery("SELECT data FROM tmdb_media WHERE work=? AND data IS NOT NULL", new String[]{video.getAsString("work")})) {
+                    if (match.moveToFirst()) {
+                        JSONObject item = new JSONObject(video.getAsString("data"));
+                        PhoneMetadata.apply(item, new JSONObject(match.getString(0)));
+                        video.put("data", item.toString());
+                    }
+                }
+                db.insertWithOnConflict("media", null, video, SQLiteDatabase.CONFLICT_REPLACE);
+            }
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
@@ -391,6 +491,15 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
         try{
             JSONObject data=item(id);
             if(data==null)return null;
+            if (data.has("onlineUrl")) {
+                String poster = data.optString("poster");
+                return OnlineCatalog.https(poster) ? SyncClient.decodeImage(OnlineCatalog.download(poster, 4_000_000)) : null;
+            }
+            String remotePoster = data.optString("poster");
+            if (OnlineCatalog.https(remotePoster)) try {
+                Bitmap picture = SyncClient.decodeImage(OnlineCatalog.download(remotePoster, 4_000_000));
+                if (picture != null) return picture;
+            } catch (Exception ignored) {}
             if(data.has("uri")){
                 if(data.has("coverUri"))try(java.io.InputStream stream=context.getContentResolver().openInputStream(Uri.parse(data.getString("coverUri")))){
                     Bitmap cover=stream==null?null:SyncClient.decodeImage(SyncClient.read(stream,4_000_000));

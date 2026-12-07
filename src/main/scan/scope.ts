@@ -11,7 +11,7 @@ export async function listSourceDirectory(
       entries: config.roots.map((root) => ({ path: root, name: root, isDir: true, size: 0, mtime: 0 })),
     };
   }
-  const path = parent || (config.kind === 'local' ? config.roots[0] ?? '' : config.root || '');
+  const path = parent || (config.kind === 'local' ? config.roots[0] ?? '' : config.kind === 'online' ? '/' : config.root || '');
   return { parent: path, entries: await provider.list(path) };
 }
 
@@ -68,7 +68,7 @@ export function sourceScanRoots(source: StorageSource): Array<{ path: string; di
       };
     });
   }
-  const roots = config.kind === 'local' ? config.roots : [config.root || '/'];
+  const roots = config.kind === 'local' ? config.roots : [config.kind === 'online' ? '/' : config.root || '/'];
   return roots.map((path) => ({
     path, displayPath: config.kind === 'local' || config.kind === 'webdav' ? path : '',
   }));

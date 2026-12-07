@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { collectReleaseAssets, GitHubReleases, windowsExecutables } from './release-assets.mjs';
+import { buildWindows, compareVersions, maintainLocalRelease, versionParts, withReleaseLock } from './pack-windows.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const releaseDir = join(root, 'release');
@@ -28,18 +29,11 @@ function run(command, args, capture = false) {
 const git = (...args) => run('git', args, true);
 const npm = (...args) => run(process.execPath, [process.env.npm_execpath, ...args]);
 
-function versionParts(value) {
-  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(value);
-  return match?.slice(1).map(BigInt);
-}
-
 function nextPatch(current, tags) {
   let latest = versionParts(current);
   for (const tag of tags) {
     const candidate = versionParts(tag);
-    if (!candidate) continue;
-    const difference = candidate.findIndex((part, index) => part !== latest[index]);
-    if (difference >= 0 && candidate[difference] > latest[difference]) latest = candidate;
+    if (candidate && compareVersions(candidate, latest) > 0) latest = candidate;
   }
   const [major, minor, patch] = latest;
   return `${major}.${minor}.${patch + 1n}`;
@@ -58,8 +52,8 @@ function packageWindows(version, productName) {
   if (hadOutput && realpathSync(output) !== output) throw new Error(`无法安全写入 ${output}`);
   npm('run', 'typecheck');
   try {
-    npm('run', 'pack', '--', '--publish=never', `--config.extraMetadata.version=${version}`,
-      `--config.directories.output=${output}`);
+    buildWindows(['--publish=never', `--config.extraMetadata.version=${version}`,
+      `--config.directories.output=${output}`]);
     npm('test');
     for (const name of windowsExecutables(version, productName)) {
       if (!existsSync(join(output, name))) throw new Error(`缺少打包产物 ${name}`);
@@ -68,6 +62,7 @@ function packageWindows(version, productName) {
     if (!hadOutput && existsSync(output)) removeVersionOutput(output);
     throw error;
   }
+  maintainLocalRelease(releaseDir, version, productName);
   console.log(`[update] Windows 安装包和便携版已生成：${output}`);
 }
 
@@ -241,22 +236,11 @@ try {
     }
     if (process.platform !== 'win32') throw new Error('请在 Windows 上运行此脚本');
     if (!process.env.npm_execpath) throw new Error('请通过 npm run update 运行');
-    mkdirSync(releaseDir, { recursive: true });
-    if (realpathSync(releaseDir) !== join(realpathSync(root), 'release')) throw new Error('release 必须位于项目目录内');
-    const lock = join(releaseDir, '.update.lock');
-    try {
-      writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      throw new Error(`更新已在运行。若上次异常中断，确认进程结束后可移除 ${lock}`);
-    }
-    try {
+    await withReleaseLock(async () => {
       const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
       if (!versionParts(pkg.version)) throw new Error('package.json 版本应为 major.minor.patch');
       await update(pkg, values);
-    } finally {
-      unlinkSync(lock);
-    }
+    });
   }
 } catch (error) {
   console.error(`[update] ${error.message}`);

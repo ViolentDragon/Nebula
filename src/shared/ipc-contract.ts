@@ -31,6 +31,9 @@ export const IPC = {
 
   sourcesList: 'sources:list',
   sourcesCreate: 'sources:create',
+  onlineSourcesImport: 'sources:online-import',
+  onlineVodSearch: 'online:vod-search',
+  onlineVodOpen: 'online:vod-open',
   sourcesUpdate: 'sources:update',
   sourcesScanScope: 'sources:scan-scope',
   sourcesRemove: 'sources:remove',
@@ -46,15 +49,25 @@ export const IPC = {
   libraryItem: 'library:item',
   libraryArtwork: 'library:artwork',
   libraryGenresUpdate: 'library:genres-update',
+  favoritesList: 'favorites:list',
+  favoritesApply: 'favorites:apply',
+  favoritesOpen: 'favorites:open',
 
   playItem: 'play:item',
   playCommand: 'play:command',
+  playLive: 'play:live',
   playStop: 'play:stop',
   playSurface: 'play:surface',
+  playVodSources: 'play:vod-sources',
+  playVodSwitch: 'play:vod-switch',
+  playVodScrape: 'play:vod-scrape',
+  playVodCancelScrape: 'play:vod-cancel-scrape',
 
   evScan: 'ev:scan',
   evPlayer: 'ev:player',
+  evPlaybackPointer: 'ev:playback-pointer',
   evLibrary: 'ev:library',
+  evFavorites: 'ev:favorites',
   evTmdbSync: 'ev:tmdb-sync',
 } as const;
 

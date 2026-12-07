@@ -26,6 +26,7 @@ final class SourcePages {
     private final Map<String,AliyunCloud.Folder> selected=new LinkedHashMap<>();
     private final List<AliyunCloud.Folder> parents=new ArrayList<>();
     private boolean scanning;
+    private java.util.concurrent.Future<?> metadataTask;
 
     SourcePages(MainActivity activity,StandaloneLibrary library){
         this.activity=activity;
@@ -51,8 +52,120 @@ final class SourcePages {
         body.addView(activity.chip("选择手机文件夹",false,this::pickPhone));
         if(!library.phoneFolder().isEmpty())body.addView(activity.action("重新扫描手机文件夹",
                 () -> scan(null,Uri.parse(library.phoneFolder()),0)));
+        section(body,"在线片源","从内置点播源搜索并加入手机影库。");
+        body.addView(activity.chip("搜索在线片源",false,() -> online("")));
+        section(body,"自动刮削","在线播放默认 1080p，可在播放页选择 2K 或 4K。");
+        CheckBox hd=new CheckBox(activity);
+        hd.setText("播放低清源时自动查找高清线路");
+        hd.setTextColor(MainActivity.FG);
+        hd.setChecked(library.autoHdScrape());
+        hd.setOnCheckedChangeListener((button,value) -> library.setAutoHdScrape(value));
+        body.addView(hd);
+        CheckBox anime=new CheckBox(activity);
+        anime.setText("Anime4K 动漫画质增强");
+        anime.setTextColor(MainActivity.FG);
+        anime.setChecked(library.anime4kEnhancement());
+        anime.setOnCheckedChangeListener((button,value) -> library.setAnime4kEnhancement(value));
+        body.addView(anime);
+        body.addView(activity.action("TMDB 影片资料刮削",this::metadata));
         section(body,"电脑影库","在同一局域网时，可以另外打开电脑上的影库。");
         body.addView(activity.chip("连接电脑影库",false,activity::openDesktopPair));
+    }
+
+    void online(String initial) {
+        LinearLayout body = activity.sourceScreen("online", "在线片源", activity::openPhoneLibrary);
+        android.widget.EditText input = new android.widget.EditText(activity);
+        input.setSingleLine(true);
+        input.setHint("搜索电影、电视剧或动漫");
+        input.setTextColor(MainActivity.FG);
+        input.setHintTextColor(MainActivity.MUTED);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        input.setText(initial);
+        body.addView(input);
+        TextView status = description(body, "从 6 个内置点播源查找视频");
+        LinearLayout results = activity.column();
+        int page = activity.pageTicket();
+        int[] revision = {0};
+        Runnable search = () -> {
+            String query = input.getText().toString().trim();
+            if (query.isEmpty()) { status.setText("请输入片名"); return; }
+            int request = ++revision[0];
+            results.removeAllViews();
+            status.setText("正在搜索在线片源…");
+            activity.async(page, () -> library.online.search(query), response -> {
+                if (request != revision[0]) return;
+                status.setText((response.hits.isEmpty() ? "暂未找到匹配的片源" : "找到 " + response.hits.size() + " 条结果") +
+                        (response.unavailable > 0 ? " · " + response.unavailable + " 个片源暂时无法连接" : ""));
+                for (OnlineCatalog.Hit hit : response.hits) {
+                    TextView option = activity.action(hit.title + " · " + hit.provider.name +
+                            (hit.remark.isEmpty() ? "" : " · " + hit.remark), () -> {
+                        int choice = ++revision[0];
+                        status.setText("正在读取分集并加入手机影库…");
+                        activity.async(page, () -> library.importOnline(hit), item -> {
+                            activity.queueMetadata();
+                            if (choice == revision[0]) activity.openOnlineItem(item);
+                        }, message -> { if (choice == revision[0]) status.setText(message); });
+                    });
+                    results.addView(option);
+                }
+            }, message -> { if (request == revision[0]) status.setText(message); });
+        };
+        body.addView(activity.chip("搜索", true, search));
+        body.addView(results);
+        input.setOnEditorActionListener((box, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) return false;
+            search.run();
+            return true;
+        });
+        if (!initial.trim().isEmpty()) search.run();
+    }
+
+    private void metadata() {
+        LinearLayout body = activity.sourceScreen("metadata", "影片资料刮削", this::home);
+        int page = activity.pageTicket();
+        TextView status = description(body, "配置 TMDB 后可补全海报、简介和评分。");
+        CheckBox automatic = new CheckBox(activity);
+        automatic.setText("入库后自动刮削影片资料");
+        automatic.setTextColor(MainActivity.FG);
+        automatic.setChecked(library.autoMetadata());
+        automatic.setOnCheckedChangeListener((button, checked) -> library.setAutoMetadata(checked));
+        body.addView(automatic);
+        android.widget.EditText credential = new android.widget.EditText(activity);
+        credential.setSingleLine(true);
+        credential.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        credential.setHint("TMDB 读取令牌或 v3 API Key");
+        credential.setTextColor(MainActivity.FG);
+        credential.setHintTextColor(MainActivity.MUTED);
+        body.addView(credential);
+        body.addView(activity.chip("验证并保存", true, () -> {
+            String secret = credential.getText().toString();
+            if (secret.trim().isEmpty()) { status.setText("请填写 TMDB 凭据"); return; }
+            status.setText("正在验证…");
+            activity.async(page, () -> { library.metadata.configure(secret); return true; }, ok -> {
+                credential.setText("");
+                status.setText("TMDB 已配置");
+                activity.queueMetadata();
+            }, status::setText);
+        }));
+        activity.async(page, () -> !library.metadata.credential().isEmpty(), configured -> {
+            if (configured) status.setText("TMDB 已配置");
+        }, status::setText);
+        body.addView(activity.action("补全现有影库", () -> {
+            if (metadataTask != null && !metadataTask.isDone()) { status.setText("正在补全影片资料…"); return; }
+            status.setText("正在补全影片资料…");
+            metadataTask = activity.scrapeMetadata(page, count -> {
+                activity.clearArtwork();
+                status.setText("完成 · 已匹配 " + count + " 部作品");
+            }, status::setText);
+        }));
+        body.addView(activity.action("取消补全", () -> {
+            if (metadataTask != null && metadataTask.cancel(true)) status.setText("已取消补全");
+        }));
+        body.addView(activity.action("移除 TMDB 凭据", () -> {
+            if (metadataTask != null) metadataTask.cancel(true);
+            activity.async(page, () -> { library.metadata.configure(""); return true; },
+                    value -> status.setText("TMDB 凭据已移除"), status::setText);
+        }));
     }
 
     private void section(LinearLayout body,String title,String caption){
@@ -246,6 +359,7 @@ final class SourcePages {
         },result -> {
             scanning=false;
             activity.clearArtwork();
+            activity.queueMetadata();
             body.addView(activity.chip("打开手机影库",true,activity::openPhoneLibrary));
             body.addView(activity.action("返回存储源",this::home));
         },error -> {

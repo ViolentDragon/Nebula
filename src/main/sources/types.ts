@@ -1,4 +1,5 @@
-import type { SourceKind } from '../../shared/types';
+import type { OnlineVideoSection, SourceKind } from '../../shared/types';
+import type { VideoDimensions } from './stream-quality';
 
 export interface RemoteEntry {
   /** provider 内部完整路径 */
@@ -8,11 +9,13 @@ export interface RemoteEntry {
   size: number;
   /** 毫秒时间戳，未知时 0 */
   mtime: number;
+  onlineVideo?: { section?: OnlineVideoSection; poster?: string; overview?: string; durationSec?: number; alternatives?: string[] };
 }
 
 export interface ResolvedMedia {
   url: string;
   headers: Record<string, string>;
+  hlsBitrate?: number;
 }
 
 export interface ProviderTestResult {
@@ -25,7 +28,8 @@ export interface ProviderTestResult {
 export interface StorageProvider {
   readonly kind: SourceKind;
   test(): Promise<ProviderTestResult>;
-  list(dirPath: string): Promise<RemoteEntry[]>;
+  list(dirPath: string, signal?: AbortSignal): Promise<RemoteEntry[]>;
+  probeVideo?(path: string, signal: AbortSignal): Promise<VideoDimensions | null>;
   /** 交给 mpv / 外部播放器的地址；某些网盘需要附带请求头 */
   resolvePlayUrl(path: string): Promise<ResolvedMedia>;
   getArtwork?(path: string, video: boolean): Promise<ResolvedMedia | null>;

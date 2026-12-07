@@ -5,17 +5,20 @@ import {
   SECTION_LABEL,
   SOURCE_KIND_LABEL,
   type AppSettings,
+  type BrowseQuery,
   type BrowseResult,
   type CatalogEntry,
   type ExternalPlayerInfo,
   type Genre,
   type MediaItem,
+  type OnlineCatalogCategory,
   type PlayerConfig,
   type PlayerEngine,
   type PlayerState,
   type ScanProgress,
   type SeriesSummary,
   type SourceConfig,
+  type SourceKind,
   type StorageSource,
   type UpdateInfo,
 } from '../shared/types';
@@ -26,8 +29,19 @@ import { call, Icon, PageHeading, type IconName } from './ui';
 import { LocalPathPicker } from './LocalPathPicker';
 import { ScanScopePage } from './ScanScopePage';
 import { InlineVideo } from './InlineVideo';
+import { LivePage } from './LivePage';
+import type { LiveStream } from '../shared/live-streams';
+import { PlayerControls, PLAYER_STATUS, fmtTime, type PlayerCommand } from './PlayerControls';
 import { api, isBrowserPreview } from './api';
-import { TmdbAttribution, TmdbSettings } from './TmdbSettings';
+import { OnlineSourceForm } from './OnlineSourceForm';
+import { OnlineSearchResults } from './OnlineSearchResults';
+import { MediaSourceBadges, mediaOrigins } from './MediaSourceBadges';
+import { FavoriteButton, FavoritesPage } from './FavoritesPage';
+import type { FavoriteAction, FavoriteSelection, FavoriteUpdate, FavoritesState } from '../shared/favorites';
+import type { VodSearchHit, VodSelection } from '../shared/vod-search';
+import { ONLINE_CATALOG_LABELS, type OnlineImportResult } from '../shared/online-sources';
+import { TmdbAttribution } from './TmdbSettings';
+import { ScrapeSettings } from './ScrapeSettings';
 import { MobileSyncSettings } from './MobileSyncSettings';
 import { usePointerMotion } from './motion';
 import { DEFAULT_LIBRARY_MENU, type LibraryMenuKey } from '../shared/library-menu';
@@ -46,7 +60,7 @@ type ViewPosition = { top: number; trigger: HTMLElement | null; key?: string };
 
 type NavKey = LibraryMenuKey | 'settings';
 type SettingsSection = 'profile' | 'system' | 'sources' | 'playback' | 'tmdb' | 'mobile' | 'updates';
-type AddSourceSelection = 'cloud' | 'local' | 'webdav' | CloudDriveId;
+type AddSourceSelection = 'cloud' | 'local' | 'webdav' | 'online' | CloudDriveId;
 type Subpage =
   | { kind: 'add'; selection: AddSourceSelection }
   | { kind: 'browse'; source: StorageSource }
@@ -71,6 +85,9 @@ const NAV: Record<LibraryMenuKey, { label: string; icon: IconName }> = {
   music: { label: '音乐', icon: 'music' },
   photo: { label: '照片', icon: 'photo' },
   continue: { label: '继续观看', icon: 'continue' },
+  favorites: { label: '收藏', icon: 'bookmark' },
+  live: { label: '电视直播', icon: 'broadcast' },
+  online: { label: '在线片源', icon: 'link' },
 };
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconName }> = [
@@ -78,14 +95,15 @@ const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconN
   { id: 'system', label: '系统', icon: 'settings' },
   { id: 'sources', label: '存储源', icon: 'sources' },
   { id: 'playback', label: '播放设置', icon: 'play' },
-  { id: 'tmdb', label: '影视元数据', icon: 'movie' },
+  { id: 'tmdb', label: '自动刮削', icon: 'scan' },
   { id: 'mobile', label: '手机同步', icon: 'link' },
   { id: 'updates', label: '关于与更新', icon: 'info' },
 ];
 
-function RailGroup({ order, current, onNavigate }: {
+function RailGroup({ order, current, unreadFavorites, onNavigate }: {
   order: readonly LibraryMenuKey[];
   current: NavKey;
+  unreadFavorites: number;
   onNavigate: (nav: LibraryMenuKey) => void;
 }) {
   const active = order.findIndex((key) => current === key);
@@ -97,6 +115,9 @@ function RailGroup({ order, current, onNavigate }: {
         aria-current={current === key ? 'page' : undefined} title={NAV[key].label} onClick={() => onNavigate(key)}>
         <Icon name={NAV[key].icon} />
         <span className="nav__label">{NAV[key].label}</span>
+        {key === 'favorites' && unreadFavorites ? <span className="favorites-nav__count" aria-label={unreadFavorites + ' 部收藏有更新'}>
+          {unreadFavorites > 99 ? '99+' : unreadFavorites}
+        </span> : null}
       </button>)}
     </div>
   </nav>;
@@ -106,20 +127,6 @@ const SCAN_STAGE: Record<ScanProgress['phase'], string> = {
   connecting: '正在连接', listing: '正在遍历', parsing: '正在识别媒体',
   saving: '正在写入影库', done: '已完成', error: '失败', cancelled: '已取消',
 };
-
-const PLAYER_STATUS: Record<PlayerState['status'], string> = {
-  idle: '空闲', resolving: '正在获取播放地址', loading: '正在加载', playing: '正在播放',
-  paused: '已暂停', ended: '播放结束', error: '播放错误',
-};
-
-function fmtTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '00:00';
-  const s = Math.floor(sec % 60);
-  const m = Math.floor((sec / 60) % 60);
-  const h = Math.floor(sec / 3600);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
-}
 
 function epLabel(item: MediaItem): string {
   if (item.episode === null) return item.year ? String(item.year) : '';
@@ -182,10 +189,16 @@ export default function App() {
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<'added' | 'title' | 'year' | 'rating'>('added');
   const [genre, setGenre] = useState<GenreFilter>('');
+  const [onlineCategory, setOnlineCategory] = useState<OnlineCatalogCategory>('all');
   const [page, setPage] = useState(0);
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
   const [total, setTotal] = useState(0);
   const [sources, setSources] = useState<StorageSource[]>([]);
+  const [favorites, setFavorites] = useState<FavoritesState>({ groups: [], entries: [] });
+  const [favoriteFilter, setFavoriteFilter] = useState('all');
+  const favoriteKeys = useMemo(() => new Set(favorites.entries.map(({ workKey }) => workKey)), [favorites.entries]);
+  const favoriteRequest = useRef(0);
+  const sourceKinds = useMemo(() => new Map(sources.map(({ id, kind }) => [id, kind])), [sources]);
   const [continueList, setContinueList] = useState<Array<{ item: MediaItem; record: { position: number; duration: number } }>>([]);
   const [detail, setDetail] = useState<SeriesPageData | null>(null);
   const [player, setPlayer] = useState<PlayerState | null>(null);
@@ -206,7 +219,10 @@ export default function App() {
   const inlineVideo = window.nebula?.inlineVideo === true;
   const watching = watch !== null;
   const watchPlayer = watch && player?.itemId === watch.item.id ? player : null;
-  const playbackFullscreen = watchPlayer?.fullscreen === true;
+  const isLive = nav === 'live';
+  const livePlayer = isLive && player?.itemId?.startsWith('live:') ? player : null;
+  const liveVideo = useRef<HTMLVideoElement>(null);
+  const playbackFullscreen = watchPlayer?.fullscreen === true || livePlayer?.fullscreen === true;
   const playRequest = useRef(0);
   const playActive = useRef(false);
   const watchReturn = useRef<ViewPosition | null>(null);
@@ -218,8 +234,9 @@ export default function App() {
   const detailRequest = useRef(0);
 
   const refreshLibrary = useCallback(() => setLibraryVersion((value) => value + 1), []);
-  const isCatalog = nav === 'all' || nav === 'movie' || nav === 'tv' || nav === 'anime';
-  const hasLibrary = nav !== 'settings' && nav !== 'continue';
+  const isOnline = nav === 'online';
+  const isCatalog = isOnline || nav === 'all' || nav === 'movie' || nav === 'tv' || nav === 'anime';
+  const hasLibrary = nav !== 'settings' && nav !== 'continue' && nav !== 'favorites' && !isLive;
   const catalogTools = hasLibrary && !detail && !subpage && !watching;
   const scanning = scan && !['done', 'cancelled', 'error'].includes(scan.phase);
   const canScan = sources.some((source) => source.enabled && source.config.scanScope?.mode !== 'pending');
@@ -277,19 +294,41 @@ export default function App() {
     }
   }, [notify]);
 
+  const handleOnlineImport = async (origin: Subpage, result: Pick<OnlineImportResult, 'added' | 'skipped'>) => {
+    setSubpage((current) => current === origin ? null : current);
+    if (!isOnline) {
+      setNav('settings');
+      setSettingsSection('sources');
+    }
+    await loadSources();
+    notify(result.added
+      ? '已添加 ' + result.added + ' 个在线片源' + (result.skipped ? ' · 跳过已添加的 ' + result.skipped + ' 个' : '')
+      : '这些在线片源已添加');
+  };
+
   const handleSourceCreated = async (origin: Subpage, source: StorageSource) => {
+    if (source.kind === 'online') {
+      setSubpage((current) => current === origin ? null : current);
+      if (!isOnline) {
+        setNav('settings');
+        setSettingsSection('sources');
+      }
+      await loadSources();
+      void startScan(source.id);
+      return;
+    }
     setSubpage((current) => current === origin ? { kind: 'scan-scope', source } : current);
     await loadSources();
     notify('存储源已连接，请选择扫描范围');
   };
 
   const loadLibrary = useCallback(async () => {
-    if (nav === 'settings' || nav === 'continue') return;
+    if (nav === 'settings' || nav === 'continue' || nav === 'favorites' || nav === 'live') return;
     const request = ++libraryRequest.current;
     setLoading(true);
     setLibraryError(null);
     try {
-      const query: Record<string, unknown> = {
+      const query: BrowseQuery = {
         sort,
         order: sort === 'title' ? 'asc' : 'desc',
         limit: PAGE_SIZE,
@@ -297,11 +336,17 @@ export default function App() {
         group: isCatalog ? 'catalog' : 'item',
       };
       const keyword = search.trim();
-      if (nav !== 'all' && (!isCatalog || !keyword)) query['section'] = nav;
-      if (keyword) query['search'] = keyword;
-      if (isCatalog && genre) query['genre'] = genre;
+      if (nav === 'online') query.onlineCategory = onlineCategory;
+      else if (nav !== 'all' && (!isCatalog || !keyword)) query.section = nav;
+      if (keyword) query.search = keyword;
+      if (isCatalog && genre) query.genre = genre;
       const res = await call<BrowseResult>(IPC.libraryBrowse, query);
       if (request !== libraryRequest.current) return;
+      const lastPage = Math.max(0, Math.ceil(res.total / PAGE_SIZE) - 1);
+      if (nav === 'online' && page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
       setEntries(res.entries ?? res.items.map((item) => ({ kind: 'item', item })));
       setTotal(res.total);
     } catch (err) {
@@ -309,7 +354,7 @@ export default function App() {
     } finally {
       if (request === libraryRequest.current) setLoading(false);
     }
-  }, [nav, sort, isCatalog, search, genre, page]);
+  }, [nav, sort, isCatalog, search, genre, page, onlineCategory]);
 
   const loadContinue = useCallback(async () => {
     setContinueLoading(true);
@@ -326,6 +371,47 @@ export default function App() {
       setContinueLoading(false);
     }
   }, []);
+
+  const loadFavorites = useCallback(async () => {
+    const request = ++favoriteRequest.current;
+    try {
+      const data = await call<FavoritesState>(IPC.favoritesList);
+      if (request === favoriteRequest.current) setFavorites(data);
+    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+  }, [notify]);
+
+  const applyFavorite = useCallback(async (action: FavoriteAction) => {
+    const request = ++favoriteRequest.current;
+    try {
+      const data = await call<FavoritesState>(IPC.favoritesApply, action);
+      if (request === favoriteRequest.current) setFavorites(data);
+      return data;
+    } catch (error) {
+      void loadFavorites();
+      throw error;
+    }
+  }, [loadFavorites]);
+
+  const toggleFavorite = (workKey: string) => {
+    void applyFavorite({ type: favoriteKeys.has(workKey) ? 'remove' : 'add', workKey })
+      .catch((error: Error) => notify(error.message));
+  };
+
+  const favoriteButton = (workKey: string | undefined, title: string, compact = false) => {
+    if (!workKey || isBrowserPreview) return null;
+    return <FavoriteButton title={title} saved={favoriteKeys.has(workKey)} compact={compact} onToggle={() => toggleFavorite(workKey)} />;
+  };
+
+  useEffect(() => {
+    if (isBrowserPreview) return;
+    void loadFavorites();
+    return api.on<FavoriteUpdate[]>(IPC.evFavorites, (updates) => {
+      void loadFavorites();
+      const first = updates[0];
+      if (first) notify(updates.length === 1 ? '《' + first.title + '》更新了 ' + first.episodes + ' 集'
+        : updates.length + ' 部收藏剧集有更新');
+    });
+  }, [loadFavorites, notify]);
 
   useEffect(() => {
     void loadSources();
@@ -377,7 +463,7 @@ export default function App() {
         return;
       }
       refreshLibrary();
-      if (reason === 'source-added') void loadSources();
+      if (reason === 'source-added' || reason === 'scan-done') void loadSources();
     });
     return () => {
       off1();
@@ -398,6 +484,20 @@ export default function App() {
       .catch((error: Error) => notify(error.message));
   }, [notify]);
 
+  const startLive = useCallback(async (channel: LiveStream & { id: string }) => {
+    playActive.current = true;
+    const request = ++playRequest.current;
+    setPlayer(null);
+    try {
+      await call(IPC.playLive, channel);
+    } catch (error) {
+      if (request === playRequest.current) {
+        playActive.current = false;
+        throw error;
+      }
+    }
+  }, []);
+
   const closeWatch = () => {
     stopPlayback();
     detailReturn.current = null;
@@ -406,7 +506,7 @@ export default function App() {
     setSubpage(null);
   };
 
-  const play = useCallback(async (item: MediaItem, series: SeriesData | null = null) => {
+  const play = useCallback(async (item: MediaItem, series: SeriesData | null = null, restart = false) => {
     const request = ++playRequest.current;
     playActive.current = true;
     setBusy(item.id);
@@ -417,13 +517,13 @@ export default function App() {
       watchReturn.current ??= detailReturn.current ?? subpageReturn.current ?? capturePosition();
       setWatch({ item, series });
       if (!series && item.seriesKey) {
-        void call<SeriesData | null>(IPC.librarySeries, { key: item.seriesKey }).then((data) => {
+        void call<SeriesData | null>(IPC.librarySeries, { key: item.seriesKey, onlineOnly: isOnline }).then((data) => {
           if (data && request === playRequest.current) setWatch({ item, series: data });
         }).catch(() => undefined);
       }
     }
     try {
-      const result = await call<{ mode: 'mpv' | 'external' | 'cancelled'; message: string }>(IPC.playItem, { itemId: item.id });
+      const result = await call<{ mode: 'mpv' | 'external' | 'cancelled'; message: string }>(IPC.playItem, { itemId: item.id, restart });
       if (request !== playRequest.current) return;
       if (result.mode === 'external') {
         playActive.current = false;
@@ -441,13 +541,13 @@ export default function App() {
     } finally {
       if (request === playRequest.current) setBusy(null);
     }
-  }, [capturePosition, inlineVideo, notify, settings?.player.engine]);
+  }, [capturePosition, inlineVideo, isOnline, notify, settings?.player.engine]);
 
-  const playerCmd = useCallback(async (command: string, value?: number | string) => {
+  const playerCmd: PlayerCommand = useCallback(async (command: string, value?: number | string) => {
     try {
-      await call(IPC.playCommand, { command, value });
+      return (await call<{ handled: boolean }>(IPC.playCommand, { command, value })).handled;
     } catch {
-      /* 控制条失败不打扰用户 */
+      return false;
     }
   }, []);
 
@@ -459,17 +559,35 @@ export default function App() {
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
       const shortcut = PLAYBACK_SHORTCUTS.find(({ code }) => code === event.code);
       if (!shortcut) return;
+      if (isLive && shortcut.command === 'seek-relative') return;
+      const video = liveVideo.current;
       const exitFullscreen = shortcut.command === "exit-fullscreen";
-      if (exitFullscreen ? !playerFullscreen : !canUsePlaybackKeys) return;
+      const toggleFullscreen = shortcut.command === "fullscreen";
+      const fullscreen = video ? document.fullscreenElement === video : playerFullscreen;
+      if (exitFullscreen && !fullscreen) return;
+      if (video ? !toggleFullscreen && !exitFullscreen && shortcut.command !== "toggle-pause"
+        : !canUsePlaybackKeys && !(fullscreen && (toggleFullscreen || exitFullscreen))) return;
       const target = event.target instanceof HTMLElement ? event.target : null;
-      if (!exitFullscreen && (target?.isContentEditable || target?.closest("input, textarea, select"))) return;
-      if (event.code === "Space" && target?.closest("button, a, [role=button]")) return;
+      const playbackKey = shortcut.code === "Space" || shortcut.code === "Enter" || shortcut.code === "NumpadEnter";
+      const editing = playbackKey ? "input:not([type=range]), textarea, select" : "input, textarea, select";
+      if (!exitFullscreen && (target?.isContentEditable || target?.closest(editing))) return;
       event.preventDefault();
-      if (!event.repeat || shortcut.repeat) void playerCmd(shortcut.command, shortcut.value);
+      if (event.repeat && !shortcut.repeat) return;
+
+      if (!video) {
+        void playerCmd(shortcut.command, shortcut.value);
+      } else if (shortcut.command === "toggle-pause") {
+        if (video.paused) void video.play().catch(() => undefined);
+        else video.pause();
+      } else if (fullscreen) {
+        void document.exitFullscreen().catch(() => undefined);
+      } else {
+        void video.requestFullscreen().catch(() => undefined);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canUsePlaybackKeys, playerFullscreen, playerCmd]);
+  }, [canUsePlaybackKeys, playerFullscreen, isLive, playerCmd]);
 
   const startScan = useCallback(
     async (sourceId?: string) => {
@@ -495,13 +613,57 @@ export default function App() {
     const request = ++detailRequest.current;
     setDetailPending(key);
     try {
-      const res = await call<SeriesData | null>(IPC.librarySeries, { key });
+      const res = await call<SeriesData | null>(IPC.librarySeries, { key, onlineOnly: isOnline });
       if (request !== detailRequest.current) return;
       if (!res) throw new Error('该剧集已从影库移除');
       detailReturn.current = origin;
       setDetail({ ...res, resume });
     } catch (err) {
       if (request === detailRequest.current) notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === detailRequest.current) setDetailPending(null);
+    }
+  };
+
+  const openVodResult = async (hit: VodSearchHit) => {
+    const origin = capturePosition();
+    const request = ++detailRequest.current;
+    setDetailPending(hit.source + ':' + hit.id);
+    try {
+      const result = await call<VodSelection>(IPC.onlineVodOpen, { source: hit.source, id: hit.id, title: hit.title });
+      if (request !== detailRequest.current) return;
+      if (result.kind === 'series') {
+        detailReturn.current = origin;
+        setDetail({ summary: result.summary, items: result.items });
+      } else {
+        openSubpage({ kind: 'movie', item: result.item });
+      }
+    } catch (error) {
+      if (request === detailRequest.current) notify(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (request === detailRequest.current) setDetailPending(null);
+    }
+  };
+
+  const openFavorite = async (workKey: string) => {
+    const origin = capturePosition();
+    const request = ++detailRequest.current;
+    setDetailPending(workKey);
+    try {
+      const selected = await call<FavoriteSelection | null>(IPC.favoritesOpen, { workKey });
+      if (request !== detailRequest.current) return;
+      if (!selected) throw new Error('这部收藏作品暂时无法在影库中找到');
+      if (selected.kind === 'series') {
+        detailReturn.current = origin;
+        setDetail({ summary: selected.summary, items: selected.items });
+      } else {
+        openSubpage({ kind: 'movie', item: selected.item });
+      }
+      if (favorites.entries.some((entry) => entry.workKey === workKey && entry.unread > 0)) {
+        void applyFavorite({ type: 'read', workKey }).catch((error: Error) => notify(error.message));
+      }
+    } catch (error) {
+      if (request === detailRequest.current) notify(error instanceof Error ? error.message : String(error));
     } finally {
       if (request === detailRequest.current) setDetailPending(null);
     }
@@ -580,15 +742,18 @@ export default function App() {
           </div>
         </div>
 
-        <RailGroup order={menuOrder ?? DEFAULT_LIBRARY_MENU} current={nav} onNavigate={changeNav} />
+        <RailGroup order={(menuOrder ?? DEFAULT_LIBRARY_MENU).filter((key) => !isBrowserPreview || key !== 'favorites')}
+          unreadFavorites={favorites.entries.filter(({ unread }) => unread > 0).length} current={nav} onNavigate={changeNav} />
       </aside>
 
       <main className="main">
         {watch ? <WatchPage selection={watch} player={watchPlayer} opening={busy === watch.item.id}
+          online={sourceKinds.get(watch.item.sourceId) === 'online'}
           error={playError?.item.id === watch.item.id ? playError.message : null}
-          onBack={closeWatch} onPlay={(item) => void play(item, watch.series)} onCommand={playerCmd} /> : null}
+          onBack={closeWatch} onPlay={(item, restart) => void play(item, watch.series, restart)} onCommand={playerCmd} /> : null}
 
-        <header className="topbar" hidden={watching}>
+        {isLive ? <LivePage desktop={!isBrowserPreview} videoRef={liveVideo} player={livePlayer} playerCmd={playerCmd} onStart={startLive} onStop={stopPlayback} /> : null}
+        <header className="topbar" hidden={watching || isLive}>
           <div className="topbar__title">
             <Icon name={nav === 'settings' ? 'settings' : NAV[nav].icon} />
             <span key={nav} className="topbar__name">{navLabel}</span>
@@ -598,7 +763,12 @@ export default function App() {
             <label className="catalog-search">
               <Icon name="search" />
               <input ref={searchInput} type="search" className="search" aria-label="搜索媒体" placeholder="搜索片名、剧名…" value={search}
-                onChange={(e) => { setSearch(e.target.value); setPage(0); }} />
+                maxLength={100} onChange={(e) => {
+                  ++detailRequest.current;
+                  setDetailPending(null);
+                  setSearch(e.target.value);
+                  setPage(0);
+                }} />
               {!search ? <kbd aria-hidden="true">Ctrl K</kbd> : null}
             </label>
             <select aria-label="作品排序" className="select" value={sort} onChange={(e) => { setSort(e.target.value as typeof sort); setPage(0); }}>
@@ -610,7 +780,7 @@ export default function App() {
           </> : null}
         </header>
 
-        {!watching && scan && scanning ? (
+        {!watching && !isLive && scan && scanning ? (
           <div className="scanbar" role="status">
             <span className="spinner" aria-hidden="true" />
             <span>
@@ -636,7 +806,7 @@ export default function App() {
           </div> : null}
         </div>
 
-        <div className="workspace-scroll" ref={workspace} hidden={watching}>
+        <div className="workspace-scroll" ref={workspace} hidden={watching || isLive}>
           <div className="workspace-page" hidden={Boolean(subpage)}>
         {nav === 'settings' ? (
           <SettingsPanel settings={settings} onSave={updateSettings}
@@ -673,11 +843,16 @@ export default function App() {
         ) : detail ? (
           <SeriesDetail
             data={detail}
+            favoriteAction={favoriteButton('series:' + detail.summary.key, detail.summary.title)}
+            origins={mediaOrigins(detail.summary, sourceKinds)}
             onBack={() => { stopPlayback(); setDetail(null); setPlayError(null); }}
             onPlay={(item) => void play(item, detail)}
             onEdit={() => openSubpage({ kind: 'genre', target: { workKey: `series:${detail.summary.key}`, title: detail.summary.title, genres: detail.summary.genres } })}
             busy={busy}
           />
+        ) : isLive ? null : nav === 'favorites' ? (
+          <FavoritesPage state={favorites} filter={favoriteFilter} pending={detailPending}
+            onFilter={setFavoriteFilter} onApply={applyFavorite} onOpen={(workKey) => void openFavorite(workKey)} />
         ) : nav === 'continue' ? (
           <section className="continue-view" aria-busy={continueLoading}>
             <PageHeading title="继续观看" icon="continue" description={continueList.length ? `${continueList.length} 项观看记录` : '从上次的播放位置继续'} />
@@ -693,6 +868,9 @@ export default function App() {
                   onClick={() => openItem(item, record.position)}>
                   <div className="catalog-card__image">
                     <Poster item={item} />
+                    <div className="catalog-card__labels">
+                      <MediaSourceBadges origins={mediaOrigins(item, sourceKinds)} />
+                    </div>
                     <span className="card__shine" aria-hidden="true" />
                     <span className="catalog-card__action" aria-hidden="true"><Icon name="play" /></span>
                   </div>
@@ -714,8 +892,19 @@ export default function App() {
             )}
           </section>
         ) : (
-          <LibraryView key={nav} home={nav === 'all'} video={isCatalog} label={navLabel} entries={entries} sourceCount={sources.length}
+          <LibraryView key={nav} home={nav === 'all'} video={isCatalog} label={navLabel} entries={entries} sourceKinds={sourceKinds}
+            favoriteButton={favoriteButton}
+            online={isOnline ? { category: onlineCategory, select: (category) => {
+              if (category === onlineCategory) return;
+              setOnlineCategory(category);
+              setPage(0);
+              setEntries([]);
+              setLoading(true);
+            } } : undefined}
+            sourceCount={isOnline ? sources.filter((source) => source.kind === 'online' && source.enabled).length : sources.length}
             total={total} loading={loading} error={libraryError} search={search} genre={genre} page={page} busy={busy}
+            onlineSearch={!isBrowserPreview && isCatalog && search.trim() ? <OnlineSearchResults key={search.trim()}
+              keyword={search.trim()} pending={detailPending} onOpen={(hit) => void openVodResult(hit)} /> : null}
             detailPending={detailPending} onAddSource={() => openAddSource('cloud')} onSources={() => openSettings('sources')}
             onRetry={refreshLibrary} onGenre={(value) => { setGenre(value); setPage(0); }} onClear={() => { setSearch(''); setGenre(''); setPage(0); }}
             onPage={setPage} onOpenSeries={(key) => void openSeries(key)} onOpenItem={openItem}
@@ -723,7 +912,8 @@ export default function App() {
             onEdit={(target) => openSubpage({ kind: 'genre', target })} />
         )}
           </div>
-          {subpage?.kind === 'movie' ? <MovieDetail item={subpage.item} busy={busy === subpage.item.id}
+          {subpage?.kind === 'movie' ? <MovieDetail item={subpage.item} origins={mediaOrigins(subpage.item, sourceKinds)}
+            favoriteAction={favoriteButton(subpage.item.workKey, subpage.item.title)} busy={busy === subpage.item.id}
             onBack={() => { stopPlayback(); setSubpage(null); }} onPlay={() => void play(subpage.item)}
             error={playError?.item.id === subpage.item.id ? playError.message : null} /> : null}
           {subpage?.kind === 'genre' ? <GenrePage target={subpage.target} onClose={() => setSubpage(null)} onSave={async (genres) => {
@@ -731,7 +921,7 @@ export default function App() {
             if (detail) {
               setDetail((current) => current ? { ...current, summary: { ...current.summary, genres: genres ?? current.summary.genres } } : current);
               if (!genres) {
-                const result = await call<SeriesData | null>(IPC.librarySeries, { key: detail.summary.key }).catch(() => null);
+                const result = await call<SeriesData | null>(IPC.librarySeries, { key: detail.summary.key, onlineOnly: isOnline }).catch(() => null);
                 if (result) setDetail((current) => current?.summary.key === result.summary.key ? { ...current, ...result } : current);
               }
             }
@@ -752,140 +942,34 @@ export default function App() {
               else notify('扫描范围已保存');
             }} /> : null}
           {subpage?.kind === 'add' ? <AddSourcePage key={subpage.selection} sources={sources} initialSelection={subpage.selection}
-            onClose={() => setSubpage(null)} onCreated={(source) => handleSourceCreated(subpage, source)} /> : null}
+            onClose={() => setSubpage(null)} onCreated={(source) => handleSourceCreated(subpage, source)}
+            onImported={(result) => handleOnlineImport(subpage, result)} /> : null}
         </div>
 
-        {!watching && player && player.status !== 'idle' ?
+        {!watching && !isLive && player && player.status !== 'idle' ?
           <PlayerControls player={player} playerCmd={playerCmd} onStop={stopPlayback} /> : null}
       </main>
     </div>
   );
 }
 
-function PlayerControls({ player, playerCmd, onStop, media }: {
-  player: PlayerState;
-  playerCmd: (command: string, value?: number | string) => void;
-  onStop: () => void;
-  media?: { title: string; episode: string | null };
-}) {
-  return (
-    <section className="player" aria-label="播放控制">
-      <div className="player__info">
-        <span className="player__mark"><Icon name="movie" /></span>
-        <div><div className="player__title" title={player.title ?? undefined}>{player.title ?? '未知'}</div>
-          <div className="player__sub">{player.status === 'error' ? (player.error ?? '播放错误') : PLAYER_STATUS[player.status]}</div></div>
-        {media ? <div className="player__now-playing">
-          <span className="player__now-title" title={media.title}>{media.title}</span>
-          {media.episode ? <span className="player__now-episode">{media.episode}</span> : null}
-        </div> : null}
-      </div>
-      <div className="player__timeline">
-        <span className="player__time">{fmtTime(player.position)}</span>
-        <input
-          className="slider"
-          aria-label="播放进度"
-          type="range"
-          min={0}
-          max={Math.max(1, player.duration)}
-          value={Math.min(player.position, player.duration || 0)}
-          onChange={(e) => void playerCmd('seek', Number(e.target.value))}
-        />
-        <span className="player__time">{fmtTime(player.duration)}</span>
-      </div>
-      <div className="player__controls">
-        <button className="btn btn--icon" onClick={() => void playerCmd('seek-relative', -10)} title="后退 10 秒（←）" aria-keyshortcuts="ArrowLeft">
-          <Icon name="rewind" />
-        </button>
-        <button className="btn btn--icon btn--play" onClick={() => void playerCmd('toggle-pause')} title="播放/暂停（空格 / K）" aria-keyshortcuts="Space K">
-          <Icon name={player.status === 'paused' ? 'play' : 'pause'} />
-        </button>
-        <button className="btn btn--icon" onClick={() => void playerCmd('seek-relative', 10)} title="前进 10 秒（→）" aria-keyshortcuts="ArrowRight">
-          <Icon name="skip" />
-        </button>
-        <button className="btn btn--icon" onClick={() => void playerCmd('mute')} title="静音（M）" aria-keyshortcuts="M">
-          <Icon name={player.muted ? 'mute' : 'volume'} />
-        </button>
-        <input
-          className="slider slider--vol"
-          aria-label="音量"
-          title="音量（↑ / ↓ 或画面上滚动鼠标）"
-          aria-keyshortcuts="ArrowUp ArrowDown"
-          type="range"
-          min={0}
-          max={150}
-          value={player.volume}
-          onChange={(e) => void playerCmd('volume', Number(e.target.value))}
-        />
-        {player.tracks.some((t) => t.type === 'audio') ? (
-          <select
-            className="select select--sm"
-            value={player.activeAudioId ?? ''}
-            onChange={(e) => void playerCmd('audio', Number(e.target.value))}
-            title="音轨"
-          >
-            {player.tracks
-              .filter((t) => t.type === 'audio')
-              .map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.title}
-                </option>
-              ))}
-          </select>
-        ) : null}
-        {player.tracks.some((t) => t.type === 'sub') ? (
-          <select
-            className="select select--sm"
-            value={player.activeSubId ?? ''}
-            onChange={(e) => void playerCmd('subtitle', Number(e.target.value))}
-            title="字幕"
-          >
-            {player.tracks
-              .filter((t) => t.type === 'sub')
-              .map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.title}
-                </option>
-              ))}
-          </select>
-        ) : null}
-        <select
-          className="select select--sm"
-          value={player.speed}
-          onChange={(e) => void playerCmd('speed', Number(e.target.value))}
-          title="倍速"
-        >
-          {[0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => (
-            <option key={v} value={v}>
-              {v}x
-            </option>
-          ))}
-        </select>
-        <button className="btn btn--icon" onClick={() => void playerCmd('fullscreen')}
-          aria-label={player.fullscreen ? '退出全屏' : '全屏'}
-          title={player.fullscreen ? '退出全屏（F / Esc）' : '全屏（F）'}
-          aria-keyshortcuts={player.fullscreen ? 'F Escape' : 'F'}>
-          <Icon name="fullscreen" />
-        </button>
-        <button className="btn btn--icon" onClick={onStop} aria-label="停止播放" title="停止播放">
-          <Icon name="close" />
-        </button>
-      </div>
-    </section>
-  );
-}
-
-function WatchPage({ selection, player, opening, error, onBack, onPlay, onCommand }: {
+function WatchPage({ selection, player, opening, online, error, onBack, onPlay, onCommand }: {
   selection: WatchSelection;
+  online: boolean;
   player: PlayerState | null;
   opening: boolean;
   error: string | null;
   onBack: () => void;
-  onPlay: (item: MediaItem) => void;
-  onCommand: (command: string, value?: number | string) => void;
+  onPlay: (item: MediaItem, restart?: boolean) => void;
+  onCommand: PlayerCommand;
 }) {
   const { item, series } = selection;
   const title = series?.summary.title ?? item.seriesTitle ?? item.title;
   const episode = item.episode !== null ? episodeDisplayLabel(item) : null;
+  const orderedEpisodes = useMemo(() => series ? groupSeasons(series.items).flatMap(([, list]) => list) : [], [series]);
+  const currentIndex = orderedEpisodes.findIndex(({ id }) => id === item.id);
+  const previous = currentIndex > 0 ? orderedEpisodes[currentIndex - 1] : undefined;
+  const next = currentIndex >= 0 ? orderedEpisodes[currentIndex + 1] : undefined;
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
   const playbackError = error ?? (!opening && player?.status === "error" ? player.error ?? "播放失败" : null);
@@ -897,14 +981,23 @@ function WatchPage({ selection, player, opening, error, onBack, onPlay, onComman
           <h1 id="watch-title" ref={heading} tabIndex={-1}>{title}</h1>
           {episode || item.year ? <span>{episode ?? item.year}</span> : null}
         </div>
+        <div className="watch-header__format">
+          {item.resolution ? <span>{item.resolution}</span> : null}
+          {item.videoCodec ? <span>{item.videoCodec}</span> : null}
+          {player?.status === 'playing' || player?.status === 'paused' ? (
+            <span className="watch-header__signal" data-playing={player.status === 'playing'}>{PLAYER_STATUS[player.status]}</span>
+          ) : null}
+        </div>
       </header>
       <div className={series ? "watch-layout watch-layout--series" : "watch-layout"}>
         <div className="watch-screen">
           <InlineVideo player={player} opening={opening} error={playbackError} onRetry={() => onPlay(item)} />
-          {player && !playbackError ? <PlayerControls player={player} playerCmd={onCommand} onStop={onBack}
-            media={player.fullscreen ? { title, episode } : undefined} /> : null}
+          {player && !playbackError ? <PlayerControls key={item.id} player={player} playerCmd={onCommand} onStop={onBack}
+            media={{ title, episode }} online={online} onRestart={player.status === 'ended' ? () => onPlay(item, true) : undefined}
+            previous={previous ? { title: episodeDisplayLabel(previous), play: () => onPlay(previous) } : undefined}
+            next={next ? { title: episodeDisplayLabel(next), play: () => onPlay(next) } : undefined} /> : null}
         </div>
-        {series ? <WatchEpisodes key={series.summary.key} series={series} activeItem={item} busy={opening ? item.id : null} onPlay={onPlay} /> : null}
+        {series ? <WatchEpisodes key={series.summary.key + ':' + (item.season ?? 1)} series={series} activeItem={item} busy={opening ? item.id : null} onPlay={onPlay} /> : null}
       </div>
     </section>
   );
@@ -927,12 +1020,16 @@ function LoadingCards({ portrait = false }: { portrait?: boolean }) {
   </div>;
 }
 
-function LibraryView({ home, video, label, entries, total, loading, error, search, genre, page, busy, sourceCount, detailPending,
+function LibraryView({ home, video, online, onlineSearch, label, entries, sourceKinds, favoriteButton, total, loading, error, search, genre, page, busy, sourceCount, detailPending,
   onRetry, onGenre, onClear, onPage, onOpenSeries, onOpenMovie, onOpenItem, onEdit, onAddSource, onSources }: {
   home: boolean;
   video: boolean;
+  online?: { category: OnlineCatalogCategory; select: (category: OnlineCatalogCategory) => void };
+  onlineSearch?: ReactNode;
   label: string;
   entries: CatalogEntry[];
+  sourceKinds: ReadonlyMap<string, SourceKind>;
+  favoriteButton: (key: string | undefined, title: string, compact?: boolean) => ReactNode;
   total: number;
   loading: boolean;
   error: string | null;
@@ -988,15 +1085,22 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
         </dl>
       </div> : null}
 
-      {!home || !showHero ? <PageHeading
+      {!online && !showHero ? <PageHeading
         title={search.trim() ? '搜索结果' : label}
         icon={search.trim() ? 'search' : Object.values(NAV).find((entry) => entry.label === label)?.icon}
         description={search.trim() ? `关键词「${search.trim()}」` : undefined}
       /> : null}
 
+      {onlineSearch}
       <div className="catalog-results" ref={results} tabIndex={-1} aria-busy={loading}>
+        {online ? <nav className="online-catalog-nav" aria-label="在线片源分类">
+          {(Object.keys(ONLINE_CATALOG_LABELS) as OnlineCatalogCategory[]).map((category) => (
+            <button key={category} className="filter-chip" aria-pressed={online.category === category}
+              onClick={() => online.select(category)}>{ONLINE_CATALOG_LABELS[category]}</button>
+          ))}
+        </nav> : null}
         <div className="catalog-heading">
-          {showHero ? <h2>全部作品</h2> : null}
+          {showHero ? <h2>全部作品</h2> : onlineSearch ? <h2>影库结果</h2> : null}
           <span>{loading ? '正在加载…' : `${total.toLocaleString('zh-CN')} ${video ? '部作品' : '项'}`}</span>
           {filtered ? <button className="btn btn--ghost btn--sm" onClick={onClear}>清除筛选</button> : null}
         </div>
@@ -1016,9 +1120,11 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
         {error ? <div className="play-error" role="alert"><span>{error}</span><button className="btn btn--ghost btn--sm" onClick={onRetry}>重新加载</button></div>
           : loading && !entries.length ? <LoadingCards portrait={video} />
           : !entries.length ? <Empty icon={filtered ? 'search' : 'movie'}
-            title={filtered ? '没有匹配的作品' : '这里还没有媒体'}
-            text={filtered ? '试试其他关键词或题材。' : '扫描存储源后，符合条件的媒体会自动出现在这里。'}
-            action={showHero || filtered ? undefined :
+            title={filtered ? (onlineSearch ? '影库中没有匹配的作品' : '没有匹配的作品') : online ? '这里还没有在线作品' : '这里还没有媒体'}
+            text={filtered ? '试试其他关键词或题材。' : online
+              ? (sourceCount ? '可切换分类，也可在存储源中查看扫描进度。' : '在桌面版「设置 → 存储源」添加并扫描在线片源后，即可浏览。')
+              : '扫描存储源后，符合条件的媒体会自动出现在这里。'}
+            action={showHero || filtered || online ? undefined :
               <button className="btn btn--ghost" onClick={sourceCount ? onSources : onAddSource}>
                 {sourceCount ? '管理存储源' : '添加存储源'} <Icon name="forward" />
               </button>} />
@@ -1039,7 +1145,10 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
                 <div className="catalog-card__image">
                   <Poster item={item} />
                   <span className="card__shine" aria-hidden="true" />
-                  <span className="catalog-card__section">{SECTION_LABEL[item.section]}</span>
+                  <div className="catalog-card__labels">
+                    <span className="catalog-card__section">{online && item.section === 'anime' && !isSeries ? '动画' : SECTION_LABEL[item.section]}</span>
+                    {video ? <MediaSourceBadges origins={mediaOrigins(item, sourceKinds)} /> : null}
+                  </div>
                   {item.rating !== null ? <span className="catalog-card__rating" title="TMDB 评分">★ {item.rating.toFixed(1)}</span> : null}
                   <span className="catalog-card__action" aria-hidden="true"><Icon name="play" /></span>
                 </div>
@@ -1051,6 +1160,7 @@ function LibraryView({ home, video, label, entries, total, loading, error, searc
                 {entry.kind === 'item' && entry.item.section === 'movie' && (entry.item.overview || entry.item.rating !== null) ?
                   <button className="catalog-card__edit catalog-card__details" data-return-key={"details:" + entry.item.id} title="影片详情" aria-label={'查看《' + name + '》的详情'}
                     onClick={() => onOpenMovie(entry.item)}><Icon name="info" /></button> : null}
+                {video ? favoriteButton(entry.workKey, name, true) : null}
                 {video && entry.workKey ? <button className="catalog-card__edit" title="修改题材" aria-label={`修改《${name}》的题材`}
                   onClick={() => onEdit({ workKey: entry.workKey!, title: name, genres: item.genres ?? [] })}><Icon name="edit" /></button> : null}
               </div>;
@@ -1110,8 +1220,10 @@ function episodeDisplayLabel(item: MediaItem): string {
   return season + " · " + episodeName(item);
 }
 
-function MovieDetail({ item, busy, onBack, onPlay, error }: {
+function MovieDetail({ item, origins, favoriteAction, busy, onBack, onPlay, error }: {
   item: MediaItem;
+  favoriteAction: ReactNode;
+  origins: ReturnType<typeof mediaOrigins>;
   busy: boolean;
   onBack: () => void;
   onPlay: () => void;
@@ -1127,16 +1239,22 @@ function MovieDetail({ item, busy, onBack, onPlay, error }: {
         {item.backdrop ? <img className="detail__backdrop" src={item.backdrop} alt="" /> : null}
         <Poster item={item} big />
         <div className="detail__identity">
-          <p className="detail__kind">电影</p>
+          <div className="detail__labels">
+            <span className="detail__kind">电影</span>
+            <MediaSourceBadges origins={origins} />
+          </div>
           <h1 className="detail__title" ref={title} tabIndex={-1}>{item.title}</h1>
           <div className="detail__meta">
             {[item.year, item.rating === null ? null : 'TMDB ' + item.rating.toFixed(1) + '/10', item.resolution].filter(Boolean).join(' · ')}
           </div>
           {item.overview ? <p className="detail__overview">{item.overview}</p> : null}
           {item.genres?.length ? <div className="detail__genres">{item.genres.map((genre) => <span key={genre}>{genre}</span>)}</div> : null}
-          <button className="btn btn--primary" disabled={busy} onClick={onPlay}>
-            <Icon name="play" /> {busy ? '正在打开…' : '播放'}
-          </button>
+          <div className="detail__actions">
+            <button className="btn btn--primary" disabled={busy} onClick={onPlay}>
+              <Icon name="play" /> {busy ? '正在打开…' : '播放'}
+            </button>
+            {favoriteAction}
+          </div>
           {error ? <p className="error" role="alert">{error}</p> : null}
         </div>
       </div>
@@ -1146,12 +1264,16 @@ function MovieDetail({ item, busy, onBack, onPlay, error }: {
 
 function SeriesDetail({
   data,
+  origins,
+  favoriteAction,
   onBack,
   onPlay,
   onEdit,
   busy,
 }: {
   data: SeriesPageData;
+  favoriteAction: ReactNode;
+  origins: ReturnType<typeof mediaOrigins>;
   onBack: () => void;
   onPlay: (item: MediaItem) => void;
   onEdit: () => void;
@@ -1176,7 +1298,10 @@ function SeriesDetail({
         {backdrop ? <img className="detail__backdrop" src={backdrop} alt="" /> : null}
         <Poster item={data.summary} big />
         <div className="detail__identity">
-          <p className="detail__kind">{SECTION_LABEL[data.summary.section]}</p>
+          <div className="detail__labels">
+            <span className="detail__kind">{SECTION_LABEL[data.summary.section]}</span>
+            <MediaSourceBadges origins={origins} />
+          </div>
           <h1 className="detail__title" ref={title} tabIndex={-1}>{data.summary.title}</h1>
           <div className="detail__meta">
             {data.summary.year ? `${data.summary.year} · ` : ''}
@@ -1191,6 +1316,7 @@ function SeriesDetail({
                 ? `续播 ${episodeDisplayLabel(nextItem)}`
                 : `播放${episodeName(nextItem)}`}
             </button> : null}
+            {favoriteAction}
             <button className="btn btn--ghost" onClick={onEdit}><Icon name="edit" /> 修改题材</button>
             {resume ? <span className="detail__progress">看到 {fmtTime(resume.position)}</span> : null}
           </div>
@@ -1282,7 +1408,7 @@ function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onSc
         </div>
       </header>
       {sources.length === 0 ? (
-        <Empty icon="sources" title="还没有存储源" text="添加网盘、本地目录或 WebDAV 后，即可扫描媒体。" />
+        <Empty icon="sources" title="还没有存储源" text="添加网盘、本地目录或在线片源，即可导入媒体。" />
       ) : (
         <div className="source-list">
           {sources.map((source) => <SourceCard key={source.id} source={source} scanning={scanning === source.id}
@@ -1311,8 +1437,10 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
   const { config } = source;
   const scope = config.scanScope;
   const pendingScope = scope?.mode === 'pending';
+  const online = config.kind === 'online';
   const path = config.kind === 'local' ? config.roots.join(' · ')
-    : config.kind === 'webdav' ? `${config.url} · ${config.root || '/'}` : '';
+    : config.kind === 'webdav' ? `${config.url} · ${config.root || '/'}`
+    : config.kind === 'online' ? URL.parse(config.url)?.hostname ?? '' : '';
 
   const run = async (action: 'test' | 'remove') => {
     setPending(action);
@@ -1331,7 +1459,7 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
 
   return <article className="surface source-card">
     <div className="source-card__row">
-      <span className="source-card__icon"><Icon name={config.kind === 'local' ? 'disk' : config.kind === 'webdav' && !config.driveBrand ? 'link' : 'cloud'} /></span>
+      <span className="source-card__icon"><Icon name={config.kind === 'local' ? 'disk' : online || (config.kind === 'webdav' && !config.driveBrand) ? 'link' : 'cloud'} /></span>
       <div className="source-card__main">
         <div className="source-card__name"><h2>{source.name}</h2><span className="badge">{sourceKindLabel(source)}</span></div>
         {path ? <div className="source-card__meta" title={path}>{path}</div> : null}
@@ -1340,7 +1468,7 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
           {source.enabled ? '已启用' : '已停用'} · {source.lastScanAt
             ? `${new Date(source.lastScanAt).toLocaleString('zh-CN')} 扫描 · ${source.lastScanCount} 项` : '尚未扫描'}
         </div>
-        <div className="source-card__meta">{pendingScope ? '尚未设置扫描范围' : scope?.mode === 'custom'
+        <div className="source-card__meta">{online ? '应用打开时每 6 小时检查更新' : pendingScope ? '尚未设置扫描范围' : scope?.mode === 'custom'
           ? '扫描 ' + scope.folders.length + ' 个文件夹' : '扫描全部文件夹'}</div>
         {source.lastError ? <p className="source-card__error">{source.lastError}</p> : null}
       </div>
@@ -1348,13 +1476,15 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
         <button className="btn btn--ghost btn--sm" disabled={Boolean(pending)} onClick={() => void run('test')}>
           {pending === 'test' ? '测试中…' : '测试连接'}
         </button>
-        <button className="btn btn--ghost btn--sm" onClick={onBrowse}><Icon name="folder" /> 浏览</button>
-        <button className={'btn btn--sm ' + (pendingScope ? 'btn--primary' : 'btn--ghost')} disabled={scanning || pending === 'remove'} onClick={onScope}>
-          <Icon name="edit" /> 扫描范围
-        </button>
+        {!online ? <>
+          <button className="btn btn--ghost btn--sm" onClick={onBrowse}><Icon name="folder" /> 浏览</button>
+          <button className={'btn btn--sm ' + (pendingScope ? 'btn--primary' : 'btn--ghost')} disabled={scanning || pending === 'remove'} onClick={onScope}>
+            <Icon name="edit" /> 扫描范围
+          </button>
+        </> : null}
         {!isBrowserPreview ? <>
           <button className="btn btn--primary btn--sm" disabled={!source.enabled || pendingScope || scanning || pending === 'remove'} onClick={onScan}>
-            <Icon name="scan" /> {scanning ? '扫描中…' : '扫描'}
+            <Icon name="scan" /> {online ? (scanning ? '刷新中…' : '刷新片源') : (scanning ? '扫描中…' : '扫描')}
           </button>
           <button ref={removeButton} className="btn btn--quiet-danger btn--sm" aria-expanded={confirmRemoval}
             disabled={Boolean(pending) || scanning} onClick={() => setConfirmRemoval((show) => !show)}>移除</button>
@@ -1695,7 +1825,7 @@ function SettingsPanel({
       </details>
       </section>
 
-      {!isBrowserPreview && section === 'tmdb' ? <TmdbSettings /> : null}
+      {!isBrowserPreview && section === 'tmdb' ? <ScrapeSettings settings={settings} onSave={onSave} /> : null}
       {!isBrowserPreview && section === 'mobile' ? <MobileSyncSettings /> : null}
 
       <section className="surface settings-section" id="update-settings" hidden={section !== 'updates'}>
@@ -1748,7 +1878,7 @@ function SettingsPanel({
   );
 }
 
-const SOURCE_TABS = ['cloud', 'local', 'webdav'] as const;
+const SOURCE_TABS = ['cloud', 'local', 'webdav', 'online'] as const;
 
 interface BrowseEntry {
   path: string;
@@ -1861,15 +1991,17 @@ function AddSourcePage({
   initialSelection,
   onClose,
   onCreated,
+  onImported,
 }: {
   sources: StorageSource[];
   initialSelection: AddSourceSelection;
   onClose: () => void;
   onCreated: (source: StorageSource) => Promise<void>;
+  onImported: (result: Pick<OnlineImportResult, 'added' | 'skipped'>) => Promise<void>;
 }) {
   const [selection, setSelection] = useState(initialSelection);
   const [submitting, setSubmitting] = useState(false);
-  const activeTab = selection === 'local' || selection === 'webdav' ? selection : 'cloud';
+  const activeTab = selection === 'local' || selection === 'webdav' || selection === 'online' ? selection : 'cloud';
   const heading = CLOUD_DRIVES.find((drive) => drive.id === selection)?.name;
 
   const close = () => {
@@ -1881,7 +2013,7 @@ function AddSourcePage({
       <PageHeading title="添加存储源" icon="sources" description="选择媒体文件所在的位置。" onBack={close} backDisabled={submitting} />
       <div className="setup-workspace">
         <div className="source-nav" role="group" aria-label="存储源类型">
-          {SOURCE_TABS.map((tab) => (
+          {SOURCE_TABS.filter((tab) => tab !== 'online' || !isBrowserPreview).map((tab) => (
             <button
               key={tab}
               aria-pressed={activeTab === tab}
@@ -1898,6 +2030,8 @@ function AddSourcePage({
           <div className="surface form-surface form-surface--wide">
             <CloudDrivePicker sources={sources} onChoose={setSelection} />
           </div>
+        ) : selection === 'online' ? (
+          <OnlineSourceForm submitting={submitting} setSubmitting={setSubmitting} onCreated={onCreated} onImported={onImported} />
         ) : (
           <div className="surface form-surface">
             <div className="section-heading">
@@ -1927,7 +2061,7 @@ function AddSourceForm({
   onClose,
   onCreated,
 }: {
-  selection: Exclude<AddSourceSelection, 'cloud'>;
+  selection: Exclude<AddSourceSelection, 'cloud' | 'online'>;
   submitting: boolean;
   setSubmitting: (submitting: boolean) => void;
   onClose: () => void;

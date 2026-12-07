@@ -4,6 +4,12 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
+import android.app.AlertDialog;
+import android.view.Surface;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -34,7 +40,19 @@ final class PhonePlayer {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final FrameLayout video;
     private final SurfaceView surface;
-    private final TextView status, time, toggle, fullscreen;
+    private final TextView status, time, toggle, fullscreen, quality, qualityStatus;
+    private final LinearLayout controlsBox;
+    private final StandaloneLibrary onlineLibrary;
+    private final Runnable hideControls = () -> { if (this.full && !this.dragging) hideFullscreenControls(); };
+    private QualityVideoView renderer;
+    private Surface decoderSurface;
+    private int qualityMode;
+    private java.util.concurrent.ExecutorService sourceWork;
+    private Future<?> routeTask;
+    private int routeRevision;
+    private boolean autoChecked, playAfterPrepare = true;
+    private JSONObject rollback;
+    private String routeStatus = "";
     private final SeekBar progress;
     private MediaPlayer player;
     private JSONObject target;
@@ -53,6 +71,7 @@ final class PhonePlayer {
 
     PhonePlayer(MainActivity activity, LibraryClient client, ExecutorService work, JSONObject item) {
         this.activity = activity; this.client = client; this.work = work; this.item = item;
+        onlineLibrary = client instanceof StandaloneLibrary && item.has("onlineUrl") ? (StandaloneLibrary) client : null;
         view = activity.column();
         view.setBackgroundColor(MainActivity.PLAYER);
 
@@ -67,32 +86,41 @@ final class PhonePlayer {
         status.setPadding(activity.dp(18), 0, activity.dp(18), 0);
         video.addView(status, new FrameLayout.LayoutParams(-1, -1));
         video.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitVideo());
-        video.setContentDescription("视频画面。轻触播放或暂停，双击切换全屏。");
+        video.setContentDescription("视频画面。全屏时轻触显示控制栏，双击切换全屏。");
         GestureDetector gestures = new GestureDetector(activity, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent event) { return true; }
-            @Override public boolean onSingleTapConfirmed(MotionEvent event) { toggle(); return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent event) { if (full) showFullscreenControls(); else toggle(); return true; }
             @Override public boolean onDoubleTap(MotionEvent event) { activity.setFullscreen(!full); return true; }
         });
         video.setOnTouchListener((v, event) -> gestures.onTouchEvent(event));
+        video.setOnHoverListener((v, event) -> {
+            if (full && event.getY() >= video.getHeight() - activity.dp(100)) showFullscreenControls();
+            return false;
+        });
         surface.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
+                if (renderer != null) return;
                 surfaceReady = true;
                 if (player != null) player.setDisplay(holder);
                 else prepare();
             }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { fitVideo(); }
             @Override public void surfaceDestroyed(SurfaceHolder holder) {
+                if (renderer != null) return;
                 surfaceReady = false;
                 if (player != null) player.setDisplay(null);
             }
         });
 
+        controlsBox = activity.column();
+        controlsBox.setBackgroundColor(MainActivity.PLAYER);
+        view.addView(controlsBox, new LinearLayout.LayoutParams(-1, -2));
         progress = new SeekBar(activity);
         progress.setMax(1000);
         progress.setEnabled(false);
         progress.setContentDescription("播放进度");
         progress.setProgressTintList(ColorStateList.valueOf(MainActivity.ACCENT));
-        view.addView(progress, new LinearLayout.LayoutParams(-1, activity.dp(32)));
+        controlsBox.addView(progress, new LinearLayout.LayoutParams(-1, activity.dp(32)));
         progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                 if (fromUser && prepared) time.setText(clock((long) player.getDuration() * value / 1000) + " / " + clock(player.getDuration()));
@@ -101,13 +129,14 @@ final class PhonePlayer {
             @Override public void onStopTrackingTouch(SeekBar bar) {
                 if (prepared) seek((long) player.getDuration() * bar.getProgress() / 1000);
                 dragging = false;
+                if (full) showFullscreenControls();
             }
         });
 
         LinearLayout controls = activity.row();
         controls.setGravity(Gravity.CENTER_VERTICAL);
         controls.setPadding(activity.dp(8), 0, activity.dp(8), activity.dp(6));
-        view.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+        controlsBox.addView(controls, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout info = activity.column();
         TextView title = activity.text(MainActivity.title(item) + MainActivity.episodeSuffix(item), 12, MainActivity.FG);
         title.setSingleLine();
@@ -115,6 +144,10 @@ final class PhonePlayer {
         info.addView(title);
         time = activity.text("00:00", 11, MainActivity.MUTED);
         info.addView(time);
+        qualityStatus = activity.text("", 11, MainActivity.MUTED);
+        qualityStatus.setSingleLine();
+        qualityStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info.addView(qualityStatus);
         controls.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         controls.addView(activity.action("−10秒", () -> jump(-10_000)));
         toggle = activity.action("暂停", this::toggle);
@@ -122,8 +155,66 @@ final class PhonePlayer {
         controls.addView(activity.action("+10秒", () -> jump(10_000)));
         fullscreen = activity.action("全屏", () -> activity.setFullscreen(!full));
         controls.addView(fullscreen);
+        quality = activity.action("1080p", this::pickQuality);
+        if (onlineLibrary != null) controls.addView(activity.action("片源", this::scrapeMenu), controls.getChildCount() - 1);
+        if (QualityVideoView.supported(activity)) {
+            controls.addView(quality, controls.getChildCount() - 1);
+            enableRenderer();
+        }
         ui.post(tick);
         open();
+    }
+
+    private void enableRenderer() {
+        surface.setVisibility(View.GONE);
+        boolean anime = onlineLibrary != null && "anime".equals(item.optString("section")) && onlineLibrary.anime4kEnhancement();
+        renderer = new QualityVideoView(activity, anime, new QualityVideoView.Listener() {
+            @Override public void ready(Surface input) {
+                if (closed || renderer == null) return;
+                decoderSurface = input; surfaceReady = true;
+                if (player != null) player.setSurface(input);
+                else prepare();
+            }
+            @Override public void applied(int mode, int width, int height, boolean anime4k) {
+                if (mode != qualityMode) return;
+                quality.setText(QualityVideoView.OPTIONS[mode]);
+                quality.setContentDescription("画质 " + quality.getText() + "，" + width + " × " + height +
+                        (anime4k ? "，Anime4K" : ""));
+                qualityStatus.setText((anime4k ? "Anime4K · " : "") + width + "×" + height +
+                        (routeStatus.isEmpty() ? "" : " · " + routeStatus));
+            }
+            @Override public void qualityFallback() {
+                qualityMode = 0;
+                quality.setText(QualityVideoView.OPTIONS[0]);
+                qualityStatus.setText("设备已回退到 1080p");
+            }
+            @Override public void unavailable() {
+                if (renderer == null) return;
+                QualityVideoView failed = renderer;
+                renderer = null;
+                surfaceReady = false;
+                decoderSurface = null;
+                failed.shutdown();
+                video.removeView(failed);
+                surface.setVisibility(View.VISIBLE);
+                quality.setVisibility(View.GONE);
+                qualityStatus.setText("使用系统画质");
+                fitVideo();
+            }
+        });
+        video.addView(renderer, 1, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+    }
+
+    private void pickQuality() {
+        if (renderer == null) return;
+        new AlertDialog.Builder(activity).setTitle("播放画质")
+                .setSingleChoiceItems(QualityVideoView.OPTIONS, qualityMode, (dialog, selected) -> {
+                    qualityMode = selected;
+                    quality.setText(QualityVideoView.OPTIONS[selected]);
+                    if (renderer != null) renderer.quality(selected);
+                    dialog.dismiss();
+                    if (full) showFullscreenControls();
+                }).setNegativeButton("关闭", null).show();
     }
 
     private void open(){open(false);}
@@ -158,7 +249,8 @@ final class PhonePlayer {
             player = next;
             next.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build());
-            next.setDisplay(surface.getHolder());
+            if (renderer != null) next.setSurface(decoderSurface);
+            else next.setDisplay(surface.getHolder());
             next.setScreenOnWhilePlaying(true);
             if (source != null) {
                 next.setDataSource(source);
@@ -173,17 +265,32 @@ final class PhonePlayer {
                 }
                 next.setDataSource(activity, Uri.parse(url), headers);
             }
-            next.setOnVideoSizeChangedListener((mp, w, h) -> { videoWidth = w; videoHeight = h; fitVideo(); });
+            next.setOnVideoSizeChangedListener((mp, w, h) -> {
+                if (closed || player != mp) return;
+                videoWidth = w; videoHeight = h;
+                if (renderer != null) renderer.videoSize(w, h);
+                fitVideo();
+                considerUpgrade();
+            });
             next.setOnPreparedListener(mp -> {
                 if (closed || player != mp) return;
+                long resume = Math.round(target.optDouble("position", 0) * 1000);
+                if (rollback != null && resume >= mp.getDuration()) {
+                    handlePlaybackError("备用线路无法从当前进度播放");
+                    return;
+                }
+                if (rollback != null) {
+                    rollback = null;
+                    setRouteStatus(target.optString("vodRoute"));
+                }
                 prepared = true;
                 lastSync = System.currentTimeMillis();
                 progress.setEnabled(true);
                 status.setVisibility(View.GONE);
-                long resume = Math.round(target.optDouble("position", 0) * 1000);
                 if (resume > 0 && resume < mp.getDuration()) seek(resume);
-                if (activity.isVisible()) mp.start();
+                if (activity.isVisible() && playAfterPrepare) mp.start();
                 update();
+                considerUpgrade();
             });
             next.setOnCompletionListener(mp -> {
                 if (closed || player != mp) return;
@@ -204,6 +311,14 @@ final class PhonePlayer {
     }
 
     private void handlePlaybackError(String message){
+        if (rollback != null) {
+            target = rollback;
+            rollback = null;
+            release();
+            setRouteStatus("备用线路不可用，已恢复原片源");
+            prepare();
+            return;
+        }
         boolean fallback=target!=null&&target.optBoolean("previewAvailable")&&!prepared;
         release();
         prepared=false;
@@ -218,6 +333,7 @@ final class PhonePlayer {
     private void showError(String message) {
         status.setText(message == null ? "暂时无法播放" : message);
         status.setVisibility(View.VISIBLE);
+        if (full) showFullscreenControls();
     }
 
     private void fitVideo() {
@@ -225,11 +341,12 @@ final class PhonePlayer {
         final float scale = Math.min((float) video.getWidth() / videoWidth, (float) video.getHeight() / videoHeight);
         final int width = Math.round(videoWidth * scale);
         final int height = Math.round(videoHeight * scale);
-        FrameLayout.LayoutParams size = (FrameLayout.LayoutParams) surface.getLayoutParams();
+        View display = renderer == null ? surface : renderer;
+        FrameLayout.LayoutParams size = (FrameLayout.LayoutParams) display.getLayoutParams();
         if (size.width == width && size.height == height) return;
         size.width = width;
         size.height = height;
-        surface.setLayoutParams(size);
+        display.setLayoutParams(size);
     }
 
     private void toggle() {
@@ -266,7 +383,9 @@ final class PhonePlayer {
             time.setText(clock(position) + " / " + clock(duration));
             if (duration > 0) progress.setProgress((int) ((long) position * 1000 / duration));
         }
-        toggle.setText(player.isPlaying() ? "暂停" : "播放");
+        boolean playing = player.isPlaying();
+        video.setKeepScreenOn(playing);
+        toggle.setText(playing ? "暂停" : "播放");
     }
 
     private void sync(boolean finished) {
@@ -285,19 +404,138 @@ final class PhonePlayer {
     }
 
     void setFullscreen(boolean fullscreenMode) {
+        if (full == fullscreenMode) return;
         full = fullscreenMode;
         fullscreen.setText(fullscreenMode ? "退出全屏" : "全屏");
+        ui.removeCallbacks(hideControls);
+        if (full) {
+            view.removeView(controlsBox);
+            video.addView(controlsBox, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+            hideFullscreenControls();
+        } else {
+            video.removeView(controlsBox);
+            view.addView(controlsBox, new LinearLayout.LayoutParams(-1, -2));
+            controlsBox.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void hideFullscreenControls() { controlsBox.setVisibility(View.GONE); }
+
+    private void showFullscreenControls() {
+        controlsBox.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideControls);
+        if (full) ui.postDelayed(hideControls, 3200);
+    }
+
+    private void considerUpgrade() {
+        if (onlineLibrary == null || !onlineLibrary.autoHdScrape() || autoChecked || !prepared ||
+                videoWidth <= 0 || videoHeight <= 0 || OnlinePlayback.fullHd(videoWidth, videoHeight)) return;
+        autoChecked = true;
+        requestRoutes(true);
+    }
+
+    private void setRouteStatus(String value) {
+        routeStatus = value;
+        qualityStatus.setText(value);
+    }
+
+    private void scrapeMenu() {
+        if (!prepared) return;
+        if (routeTask != null) {
+            cancelRoutes();
+            setRouteStatus("已取消刮削");
+            return;
+        }
+        new AlertDialog.Builder(activity).setTitle("片源与刮削")
+                .setItems(new String[]{"刮削高清源", "切换片源"}, (dialog, choice) -> requestRoutes(choice == 0))
+                .setNegativeButton("关闭", null).show();
+    }
+
+    private void requestRoutes(boolean improve) {
+        if (onlineLibrary == null || !prepared || player.getDuration() <= 0) return;
+        autoChecked = true;
+        if (sourceWork == null) sourceWork = Executors.newSingleThreadExecutor();
+        int revision = ++routeRevision, width = videoWidth, height = videoHeight, duration = player.getDuration();
+        setRouteStatus(improve ? "正在后台核验高清源…" : "正在读取备用片源…");
+        routeTask = sourceWork.submit(() -> {
+            try {
+                List<OnlineCatalog.Route> routes = onlineLibrary.online.routes(item);
+                OnlinePlayback.Candidate best = improve ? OnlinePlayback.findBetter(routes, width, height, duration) : null;
+                ui.post(() -> {
+                    if (closed || revision != routeRevision) return;
+                    routeTask = null;
+                    if (!prepared) return;
+                    if (!improve) chooseRoute(routes);
+                    else if (best != null && player.getDuration() - player.getCurrentPosition() > 5000) {
+                        switchRoute(best.route, best.route.name + " · " + best.quality());
+                    } else setRouteStatus("继续播放当前片源");
+                });
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            } catch (Exception error) {
+                ui.post(() -> {
+                    if (closed || revision != routeRevision) return;
+                    routeTask = null;
+                    setRouteStatus("备用片源暂不可用");
+                });
+            }
+        });
+    }
+
+    private void chooseRoute(List<OnlineCatalog.Route> routes) {
+        List<OnlineCatalog.Route> choices = new ArrayList<>();
+        choices.add(new OnlineCatalog.Route(item.optString("vodName", "影库原片源"), item.optString("onlineUrl"), true));
+        choices.addAll(routes);
+        String current = target.optString("url");
+        String[] names = new String[choices.size()];
+        int selected = -1;
+        for (int i = 0; i < choices.size(); i++) {
+            OnlineCatalog.Route option = choices.get(i);
+            names[i] = option.name;
+            if (option.url.equals(current)) selected = i;
+        }
+        setRouteStatus(target.optString("vodRoute"));
+        new AlertDialog.Builder(activity).setTitle("本集片源").setSingleChoiceItems(names, selected, (dialog, choice) -> {
+            dialog.dismiss();
+            OnlineCatalog.Route selection = choices.get(choice);
+            switchRoute(selection, selection.name);
+        }).setNegativeButton("关闭", null).show();
+    }
+
+    private void switchRoute(OnlineCatalog.Route choice, String name) {
+        if (!prepared || choice.url.equals(target.optString("url"))) return;
+        try {
+            double position = player.getCurrentPosition() / 1000.0;
+            JSONObject next = new JSONObject().put("url", choice.url).put("position", position).put("vodRoute", name);
+            rollback = new JSONObject(target.toString()).put("position", position);
+            playAfterPrepare = player.isPlaying();
+            sync(false);
+            release();
+            target = next;
+            progress.setEnabled(false);
+            prepare();
+        } catch (org.json.JSONException ignored) { setRouteStatus("无法切换该片源"); }
+    }
+
+    private void cancelRoutes() {
+        routeRevision++;
+        if (routeTask != null) routeTask.cancel(true);
+        routeTask = null;
     }
 
     void close() {
         if (closed) return;
         sync(ended);
         closed = true;
+        cancelRoutes();
+        if (sourceWork != null) sourceWork.shutdownNow();
         ui.removeCallbacksAndMessages(null);
         release();
+        if (renderer != null) renderer.shutdown();
     }
 
     private void release() {
+        video.setKeepScreenOn(false);
         prepared = false;
         if (player != null) {
             player.reset();

@@ -1,6 +1,6 @@
 import { openDatabase, type SqliteHandle, type SqlValue } from './sqlite';
 import { USER_PROFILE_KEY } from '../user-profile';
-import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, SCHEMA_VERSION, WORK_KEY } from './schema';
+import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, SCHEMA_VERSION, WORK_KEY } from './schema';
 import { TMDB_CREDENTIAL_KEY, type TmdbMetadata, type TmdbWork } from '../metadata/tmdb';
 import { NUMBERED_TITLE_PREFIX, parseMediaFile } from '../scan/namer';
 import type {
@@ -32,8 +32,16 @@ const num = (v: unknown): number | null => {
 };
 const mustNum = (v: unknown, fallback = 0): number => num(v) ?? fallback;
 const bool = (v: unknown): boolean => mustNum(v) === 1;
+const ONLINE_SOURCE_SCOPE = "source_id IN (SELECT id FROM sources WHERE kind = 'online' AND enabled = 1)";
+const ONLINE_CATALOG_SCOPE = {
+  all: "section IN ('movie', 'tv', 'anime')",
+  animation: "section = 'anime' AND series_key IS NULL",
+  anime: "section = 'anime' AND series_key IS NOT NULL",
+  tv: "section = 'tv'",
+  movie: "section = 'movie'",
+};
 const EPISODE_KEY = 'COALESCE(season, 1), COALESCE(episode, -1), COALESCE(episode_end, episode, -1)';
-const FILE_PREFERENCE = `CASE resolution WHEN '2160p' THEN 4 WHEN '1080p' THEN 3 WHEN '720p' THEN 2 ELSE 1 END DESC,
+const FILE_PREFERENCE = `CASE resolution WHEN '4K' THEN 5 WHEN '2160p' THEN 5 WHEN '2K' THEN 4 WHEN '1440p' THEN 4 WHEN '1080p' THEN 3 WHEN '720p' THEN 2 ELSE 1 END DESC,
                          size DESC, id`;
 const FIRST_EPISODE_ORDER = 'CASE WHEN season = 0 THEN 1 ELSE 0 END, COALESCE(season, 1), episode IS NULL, episode, episode_end, id';
 
@@ -45,6 +53,7 @@ function readGenres(value: unknown): Genre[] {
 function rowToItem(row: Row): MediaItem {
   return {
     id: mustStr(row['id']),
+    workKey: str(row['work_key']) ?? undefined,
     sourceId: mustStr(row['source_id']),
     path: mustStr(row['path']),
     name: mustStr(row['name']),
@@ -211,8 +220,8 @@ ON CONFLICT(source_id, path) DO UPDATE SET
   overview = COALESCE(items.overview, excluded.overview),
   rating = COALESCE(items.rating, excluded.rating),
   duration_sec = COALESCE(items.duration_sec, excluded.duration_sec),
-  width = COALESCE(items.width, excluded.width),
-  height = COALESCE(items.height, excluded.height),
+  width = COALESCE(excluded.width, items.width),
+  height = COALESCE(excluded.height, items.height),
   missing = 0,
   updated_at = excluded.updated_at
 `;
@@ -224,9 +233,11 @@ export interface Repository {
   listSources(): StorageSource[];
   getSource(id: string): StorageSource | null;
   insertSource(source: StorageSource): void;
+  insertSources(sources: readonly StorageSource[]): void;
   updateSource(source: StorageSource): void;
   deleteSource(id: string): void;
   clearSourceItems(sourceId: string): void;
+  scheduleOnlineQualityRefresh(): void;
 
   beginScan(sourceId: string): void;
   finishScan(sourceId: string, seenItemIds: ReadonlySet<string>): void;
@@ -234,11 +245,11 @@ export interface Repository {
   getItem(id: string): MediaItem | null;
   getItemsByIds(ids: string[]): MediaItem[];
   browse(query: BrowseQuery): BrowseResult;
-  getSeries(key: string): { summary: SeriesSummary; items: MediaItem[] } | null;
+  getSeries(key: string, onlineOnly?: boolean): { summary: SeriesSummary; items: MediaItem[] } | null;
   updateWorkGenres(workKey: string, genres: Genre[] | null): void;
   sectionCounts(): Array<{ section: LibrarySection; count: number }>;
   countItems(): number;
-  updateItemMeta(id: string, meta: Partial<Pick<MediaItem, 'poster' | 'backdrop' | 'overview' | 'rating' | 'durationSec' | 'width' | 'height' | 'year' | 'title'>>): void;
+  updateItemMeta(id: string, meta: Partial<Pick<MediaItem, 'poster' | 'backdrop' | 'overview' | 'rating' | 'durationSec' | 'width' | 'height' | 'resolution' | 'year' | 'title'>>): void;
 
   savePlayback(record: PlaybackRecord): void;
   getPlayback(itemId: string): PlaybackRecord | null;
@@ -309,6 +320,7 @@ export function createRepository(file: string): Repository {
         repairNumberedMovieTitles(db);
       }
       if (currentVersion < 5) db.exec(DDL_V5);
+      if (currentVersion < 6) db.exec(DDL_V6);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       db.exec('COMMIT');
     } catch (err) {
@@ -369,6 +381,9 @@ export function createRepository(file: string): Repository {
         source.createdAt,
       );
     },
+    insertSources(sources) {
+      tx(() => sources.forEach((source) => repo.insertSource(source)));
+    },
     updateSource(source) {
       db.prepare(
         `UPDATE sources SET kind = ?, name = ?, config = ?, enabled = ?, last_scan_at = ?, last_scan_count = ?, last_error = ? WHERE id = ?`,
@@ -391,6 +406,15 @@ export function createRepository(file: string): Repository {
     },
     clearSourceItems(sourceId) {
       db.prepare('DELETE FROM items WHERE source_id = ?').run(sourceId);
+    },
+
+    scheduleOnlineQualityRefresh() {
+      const key = 'onlineResolutionPolicyVersion';
+      if (repo.getSetting(key) === 3) return;
+      tx(() => {
+        db.prepare("UPDATE sources SET last_scan_at = NULL WHERE kind = 'online' AND enabled = 1").run();
+        repo.setSetting(key, 3);
+      });
     },
 
     beginScan(sourceId) {
@@ -449,6 +473,12 @@ export function createRepository(file: string): Repository {
       const group = videoSearch && query.group !== 'series' ? 'catalog' : (query.group ?? 'item');
       const scope = ['missing = 0'];
       const scopeParams: SqlValue[] = [];
+      const category = query.onlineCategory;
+      const online = category !== undefined;
+      if (category !== undefined) {
+        scope.push(ONLINE_SOURCE_SCOPE, Object.hasOwn(ONLINE_CATALOG_SCOPE, category)
+          ? ONLINE_CATALOG_SCOPE[category] : ONLINE_CATALOG_SCOPE.all);
+      }
       if (query.section) {
         scope.push('section = ?');
         scopeParams.push(query.section);
@@ -457,9 +487,13 @@ export function createRepository(file: string): Repository {
         scope.push('source_id = ?');
         scopeParams.push(query.sourceId);
       }
+      if (query.workKey) {
+        scope.push('work_key = ?');
+        scopeParams.push(query.workKey);
+      }
       if (group === 'series') scope.push('series_key IS NOT NULL');
       // 首页的片库独立于音乐和照片分区。
-      if (group === 'catalog' && !query.section) scope.push("section IN ('movie', 'tv', 'anime')");
+      if (group === 'catalog' && !query.section && !online) scope.push("section IN ('movie', 'tv', 'anime')");
 
       const filters: string[] = [];
       const filterParams: SqlValue[] = [];
@@ -522,7 +556,7 @@ export function createRepository(file: string): Repository {
           ORDER BY ${orderCol} ${order}, title ASC, work_key ASC LIMIT ? OFFSET ?
         ) SELECT cards.*,
           (SELECT MAX(i.episode) FROM items i JOIN playback p ON p.item_id = i.id
-           WHERE i.series_key = cards.sk AND i.missing = 0 AND p.finished = 0) AS last_watched_episode,
+           WHERE i.series_key = cards.sk AND i.missing = 0 AND p.finished = 0${online ? ' AND ' + ONLINE_SOURCE_SCOPE : ''}) AS last_watched_episode,
           (SELECT s.poster_item_id FROM scoped s
            WHERE s.work_key = cards.work_key AND s.poster_item_id IS NOT NULL
            ORDER BY CASE WHEN s.id = cards.artwork_id THEN 0 ELSE 1 END, s.poster_item_id LIMIT 1) AS poster_item_id,
@@ -553,7 +587,7 @@ export function createRepository(file: string): Repository {
       }
 
       const whereSql = [...scope, ...filters].join(' AND ');
-      const total = mustNum(db.prepare(`SELECT COUNT(*) AS c FROM items WHERE ${whereSql}`).get(...params)?.['c']);
+      const total = mustNum(db.prepare(`SELECT COUNT(*) AS c FROM library_items WHERE ${whereSql}`).get(...params)?.['c']);
       const items = db
         .prepare(
           `SELECT * FROM library_items WHERE ${whereSql} ORDER BY ${orderCol} ${order}, title ASC LIMIT ? OFFSET ?`,
@@ -563,12 +597,13 @@ export function createRepository(file: string): Repository {
       return { total, items, series: [] };
     },
 
-    getSeries(key) {
+    getSeries(key, onlineOnly) {
+      const scope = 'series_key = ? AND missing = 0' + (onlineOnly === true ? ' AND ' + ONLINE_SOURCE_SCOPE : '');
       const rows = db
         .prepare(
           `WITH ranked AS (
              SELECT library_items.*, ROW_NUMBER() OVER (PARTITION BY ${EPISODE_KEY} ORDER BY ${FILE_PREFERENCE}) AS preference
-             FROM library_items WHERE series_key = ? AND missing = 0
+             FROM library_items WHERE ${scope}
            ) SELECT * FROM ranked WHERE preference = 1 ORDER BY ${FIRST_EPISODE_ORDER}`,
         )
         .all(key)
@@ -579,12 +614,12 @@ export function createRepository(file: string): Repository {
       const info = db.prepare(`SELECT MIN(display_year) AS year, MAX(display_poster) AS poster,
                                MAX(display_overview) AS overview, MAX(display_rating) AS rating,
                                MAX(added_at) AS added_at, GROUP_CONCAT(DISTINCT source_id) AS source_ids
-                               FROM library_items WHERE series_key = ? AND missing = 0`).get(key);
+                               FROM library_items WHERE ${scope}`).get(key);
       const posterItemId = db.prepare(`SELECT poster_item_id FROM items
-        WHERE series_key = ? AND missing = 0 AND poster_item_id IS NOT NULL
+        WHERE ${scope} AND poster_item_id IS NOT NULL
         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, poster_item_id LIMIT 1`).get(key, first.id);
       const genres = db.prepare(`SELECT DISTINCT value FROM items JOIN json_each(items.genres)
-                                 WHERE series_key = ? AND missing = 0`).all(key).map((row) => row['value']);
+                                 WHERE ${scope}`).all(key).map((row) => row['value']);
       const override = db.prepare('SELECT genres FROM work_genres WHERE work_key = ?').get(`series:${key}`);
       const summary: SeriesSummary = {
         key,
@@ -645,6 +680,7 @@ export function createRepository(file: string): Repository {
       if (meta.durationSec !== undefined) push('duration_sec', meta.durationSec);
       if (meta.width !== undefined) push('width', meta.width);
       if (meta.height !== undefined) push('height', meta.height);
+      if (meta.resolution !== undefined) push('resolution', meta.resolution);
       if (meta.year !== undefined) push('year', meta.year);
       if (meta.title !== undefined) push('title', meta.title);
       if (sets.length === 0) return;

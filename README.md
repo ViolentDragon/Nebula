@@ -80,10 +80,10 @@ Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 Med
 
 在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本计算下一个补丁版本，本地构建并验证 Windows 安装版和便携版，把版本文件及 Git 未忽略的工作区变更提交到当前分支，再一起推送分支和标签。软件包上传到同一个 GitHub Release，逐个校验后公开。遇到上传失败时，重跑可继续发布同一标签。
 
-- 先将已打包的其他平台文件放到 `release/android/`、`release/windows/`、`release/macos/`、`release/linux/` 或 `release/ios/`。也可放在该次发布的 `release/v版本号/` 或其中的平台子目录。不同架构或版本使用不同文件名，应用自己的版本号随安装包保留。
+- Android 安装包更新到 `release/android/`。其他平台附件放到当次发布的 `release/v版本号/` 或其中的平台子目录。不同架构或版本使用不同文件名，应用自己的版本号随安装包保留。
 - `update-release.cmd --list-assets` 可查看当前版本的本地附件，添加 `--tag v0.1.4` 可指定版本。旧版本目录和用于本机运行的 `release/desktop/` 不参与收集。
 - `update-release.cmd --assets-only --tag v0.1.4` 给已发布版本补传其他平台的附件。已经上传且 SHA-256 相同的文件会跳过，同名但内容不同的附件需要用新文件名发布。
-- `update-release.cmd --package-only` 生成当前版本的 Windows 软件包。Windows GitHub Actions 工作流可手动运行，给现有标签构建 Windows 版。
+- `update-release.cmd --package-only` 生成当前版本的 Windows 软件包。完整的 Windows 打包成功后会同步 `release/desktop/`，并清理较旧的版本目录与历史备份目录。`npm run deploy` 将快捷方式指向 `release/desktop/`。Windows GitHub Actions 工作流可手动运行，给现有标签构建 Windows 版。
 - 发布使用已有的 HTTPS GitHub Git 凭据，也可通过 `GH_TOKEN` 指定拥有目标仓库内容写入权限的令牌。首次推送工作流文件还需要工作流写入权限。
 
 ### 内置 mpv

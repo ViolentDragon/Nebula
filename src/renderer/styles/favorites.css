@@ -1,0 +1,57 @@
+.favorite-toggle[aria-pressed='true'] { color: var(--accent-light); }
+.favorite-toggle[aria-pressed='true'] .icon { fill: currentColor; }
+.favorite-toggle--card {
+  position: absolute;
+  inset: auto 8px 7px auto;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.favorite-toggle--card:hover { border-color: var(--line); background: var(--hover); color: var(--ink); }
+.favorite-toggle--card .icon { width: 16px; height: 16px; }
+.catalog-card:has(.favorite-toggle--card) .card__body { padding-right: 41px; }
+.favorites-nav__count {
+  margin-inline-start: auto;
+  padding: 1px 5px;
+  border-radius: 6px;
+  color: var(--accent-ink);
+  background: var(--accent);
+  font: 650 11px/1.35 var(--numbers);
+}
+.favorites-page__filters, .favorites-page__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.favorites-page__filters { margin-bottom: 15px; }
+.favorites-page > .favorites-page__actions { margin: 0 0 13px; }
+.favorites-page__actions > .input { width: min(250px, 100%); }
+.favorites-page__empty { padding: 25px 0; color: var(--muted); }
+.favorites-page__list { overflow: hidden; margin: 0; padding: 0; list-style: none; }
+.favorites-page__entry { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 9px 12px; }
+.favorites-page__entry + .favorites-page__entry { border-top: 1px solid var(--line-soft); }
+.favorites-page__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--ink);
+  background: none;
+  font-weight: 670;
+  text-align: start;
+}
+.favorites-page__title:hover { background: var(--hover); }
+.favorites-page__title > .icon { flex: none; width: 16px; height: 16px; color: var(--accent-light); }
+.favorites-page__title > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.favorites-page__unread { flex: none; padding: 2px 6px; border-radius: 5px; background: var(--accent-fill); color: var(--accent-light); white-space: nowrap; }
+.favorites-page__entry .select { max-width: min(180px, 100%); }
+@media (max-width: 730px) {
+  .favorites-page__entry { flex-wrap: wrap; }
+  .favorites-page__title { width: 100%; }
+}

@@ -320,9 +320,9 @@ class MobileSync {
         const provider = this.options.providerFor(item.sourceId);
         const record = repo.getPlayback(item.id);
         const position = record && !record.finished && record.position > 5 ? record.position : 0;
-        if (provider.kind === 'aliyun') {
+        if (provider.kind === 'aliyun' || provider.kind === 'online') {
           const media = await provider.resolvePlayUrl(item.path);
-          if (!/^https:\/\//i.test(media.url)) throw new SyncError(502, '阿里云盘没有返回安全的播放地址');
+          if (!/^https:\/\//i.test(media.url)) throw new SyncError(502, '存储源没有返回安全的播放地址');
           const headers = Object.fromEntries(Object.entries(media.headers)
             .filter(([key]) => ['referer', 'origin', 'user-agent'].includes(key.toLowerCase())));
           json(res, 200, { position, url: media.url, headers });

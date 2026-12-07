@@ -1,6 +1,8 @@
 @import './styles/library.css';
 @import './styles/settings.css';
 @import './styles/player.css';
+@import './styles/live.css';
+@import './styles/favorites.css';
 
 /* Slate surfaces, a cool reading scale, and a single accent drawn from the hero artwork. */
 :root {

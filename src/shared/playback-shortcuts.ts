@@ -14,6 +14,8 @@ export const PLAYBACK_SHORTCUTS: readonly PlaybackShortcut[] = [
   { code: 'ArrowUp', mpv: 'UP', command: 'volume-relative', value: 5, repeat: true },
   { code: 'ArrowDown', mpv: 'DOWN', command: 'volume-relative', value: -5, repeat: true },
   { code: 'KeyM', mpv: 'm', command: 'mute' },
+  { code: 'Enter', mpv: 'ENTER', command: 'fullscreen' },
+  { code: 'NumpadEnter', mpv: 'KP_ENTER', command: 'fullscreen' },
   { code: 'KeyF', mpv: 'f', command: 'fullscreen' },
   { code: 'Escape', mpv: 'ESC', command: 'exit-fullscreen' },
 ];
