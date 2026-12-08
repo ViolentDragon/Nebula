@@ -520,7 +520,8 @@ public final class MainActivity extends Activity {
             }
             season = seasons.isEmpty() ? 1 : seasons.keySet().iterator().next();
             for (int number : seasons.keySet()) if (number > 0) { season = number; break; }
-            if (resume != null) season = resume.optInt("season", season);
+            int requestedSeason = item.optInt("season", -1);
+            if (seasons.containsKey(requestedSeason)) season = requestedSeason;
             JSONObject summary = data.optJSONObject("summary");
             if (summary != null) drawDetails(body, summary);
         }, loading::setText);

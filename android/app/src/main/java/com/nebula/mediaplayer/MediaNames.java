@@ -30,6 +30,12 @@ final class MediaNames {
         this.year=year; this.season=season; this.episode=episode; this.episodeEnd=episodeEnd;
     }
 
+    static int onlineSeason(String title) {
+        Matcher marker = SEASON.matcher(Normalizer.normalize(title, Normalizer.Form.NFKC));
+        if (!marker.find()) return -1;
+        return marker.group(1) == null ? Integer.parseInt(marker.group(2)) : chineseNumber(marker.group(1));
+    }
+
     static MediaNames online(OnlineCatalog.Hit hit, OnlineCatalog.Episode episode) {
         String series = episode.episode >= 0 ? hit.section + ":" + key(hit.title) : null;
         String work = series == null ? hit.section + ":" + key(hit.title) + "#" + hit.year : series;

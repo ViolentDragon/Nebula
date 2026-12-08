@@ -359,11 +359,16 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
         String source = "online:" + hit.provider.id + ":" + hit.id;
         OnlineCatalog.Hit detail = online.detail(hit);
         List<ContentValues> rows = new ArrayList<>();
-        JSONObject first = null;
-        for (OnlineCatalog.Episode episode : OnlineCatalog.episodes(detail).values()) {
+        JSONObject first = null, selected = null;
+        int requestedSeason = MediaNames.onlineSeason(hit.title);
+        Map<String, OnlineCatalog.Episode> episodes = OnlineCatalog.episodes(detail);
+        for (OnlineCatalog.Episode episode : episodes.values()) {
             List<String> urls = new ArrayList<>(episode.urls);
             if (urls.isEmpty()) continue;
-            String id = source + ":" + episode.season + ":" + episode.episode;
+            // Keep the saved playback ID when a previously implicit season is corrected.
+            int idSeason = episode.idSeason != episode.season && episodes.containsKey(episode.idSeason + ":" + episode.episode)
+                    ? episode.season : episode.idSeason;
+            String id = source + ":" + idSeason + ":" + episode.episode;
             JSONObject data = new JSONObject().put("onlineUrl", urls.get(0))
                     .put("vodAlternatives", new JSONArray(urls.subList(1, urls.size())))
                     .put("vodSource", hit.provider.id).put("vodName", hit.provider.name)
@@ -372,10 +377,14 @@ final class StandaloneLibrary extends SQLiteOpenHelper implements LibraryClient 
             if (OnlineCatalog.https(poster)) data.put("poster", poster);
             rows.add(row(id, source, MediaNames.online(detail, episode), detail.title, "", data));
             if (first == null) first = data;
+            if (selected == null && episode.season == requestedSeason) selected = data;
         }
         if (first == null) throw new IOException("该片源暂无可播放的视频");
+        if (requestedSeason >= 0 && !first.isNull("seriesKey") && selected == null) {
+            throw new IOException("该片源未返回第 " + requestedSeason + " 季的分集");
+        }
         replace(source, rows);
-        return item(first.getString("id"));
+        return item((selected == null ? first : selected).getString("id"));
     }
 
     boolean autoHdScrape() { return preferences.getBoolean("auto-hd-scrape", true); }

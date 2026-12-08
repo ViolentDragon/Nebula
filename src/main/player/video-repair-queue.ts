@@ -11,7 +11,8 @@ import { restoreVideo, type VideoRepairTools } from './video-repair';
 
 const INITIAL_REPAIR_PRIORITY = 2;
 const NEW_EPISODE_PRIORITY = 3;
-const PLAYBACK_PRIORITY = 4;
+const MANUAL_REPAIR_PRIORITY = 4;
+const PLAYBACK_PRIORITY = 5;
 
 export class VideoRepairQueue {
   private active: AbortController | undefined;
@@ -77,7 +78,7 @@ export class VideoRepairQueue {
   enqueue(itemId: string, target: VideoRepairTarget): void {
     if (!this.tools()) throw new Error('未找到 Video2X 或 FFmpeg');
     this.checkRepairFile(itemId, target);
-    this.repo.queueVideoRepair(itemId, target, { retry: true, priority: 1 });
+    this.repo.queueVideoRepair(itemId, target, { retry: true, priority: MANUAL_REPAIR_PRIORITY });
     this.update(itemId);
     this.start();
   }
@@ -85,8 +86,8 @@ export class VideoRepairQueue {
   enqueuePlayback(item: MediaItem): void {
     this.checkRepairFile(item.id, '4k');
     const current = this.queueSeriesFrom(item, PLAYBACK_PRIORITY, true);
+    this.preferredItemId = item.id;
     if (current?.status === 'queued' || current?.status === 'running') {
-      this.preferredItemId = item.id;
       const processing = this.processing;
       if (processing && (processing.itemId !== item.id || processing.target !== '4k')) {
         processing.abort.abort();
@@ -103,11 +104,11 @@ export class VideoRepairQueue {
     return job;
   }
 
-  getProgress(item: MediaItem): VideoRepairOverview {
-    const episodes = this.repo.listVideoRepairEpisodes(item);
-    const job = this.repo.listVideoRepairs(item.id).find(({ target }) => target === '4k');
+  getProgress(item: MediaItem, target: VideoRepairTarget = '4k'): VideoRepairOverview {
+    const episodes = this.repo.listVideoRepairEpisodes(item, target);
+    const job = this.repo.listVideoRepairs(item.id).find((entry) => entry.target === target);
     const processing = this.processing;
-    const activeEpisode = processing?.target === '4k'
+    const activeEpisode = processing?.target === target
       ? episodes.find((episode) => episode.itemId === processing.itemId) ??
         (job && processing.itemId === item.id
           ? { itemId: item.id, season: item.season, episode: item.episode, status: job.status } : null)
@@ -123,6 +124,7 @@ export class VideoRepairQueue {
     }
     return {
       available: Boolean(this.tools()),
+      runningTarget: processing?.target ?? null,
       current: job ? { target: job.target, status: job.status, error: job.error } : null,
       active: activeEpisode && processing ? { ...activeEpisode, progress: processing.progress } : null,
       series,
@@ -151,6 +153,11 @@ export class VideoRepairQueue {
     });
   }
 
+  pauseRemovedWork(): void {
+    const processing = this.processing;
+    if (processing && !this.repo.getItem(processing.itemId)) processing.abort.abort();
+  }
+
   dispose(): void {
     this.closed = true;
     this.active?.abort();
@@ -172,14 +179,24 @@ export class VideoRepairQueue {
         const item = this.repo.getItem(job.itemId);
         const source = item && this.repo.getSource(item.sourceId);
         if (!item || item.missing || !source?.enabled) throw new Error('此视频的片源已移除或停用');
-        const media = await this.resolve(item, source, task);
-        task.throwIfAborted();
-        const tier = media.dimensions && resolutionLabel(media.dimensions);
-        const native = tier === '4K' || (job.target === '2k' && tier === '2K');
-        const video = native ? null : await this.restore(
-          tools, media, job.target, this.directory(), item.id, item.section === 'anime', task,
-          (progress) => { processing.progress = progress; },
-        );
+        const progress = (update: VideoRepairProgress) => { processing.progress = update; };
+        const cached = job.target === '2k' ? this.repo.listVideoRepairs(item.id)
+          .find(({ target, status }) => target === '4k' && status === 'ready')?.video : null;
+        let video = cached && existsSync(cached.path)
+          ? await this.restore(tools, { url: cached.path, headers: {} }, job.target, this.directory(),
+            item.id, item.section === 'anime', task, progress, true).catch(() => {
+              task.throwIfAborted();
+              return null;
+            })
+          : null;
+        if (!video) {
+          const media = await this.resolve(item, source, task);
+          task.throwIfAborted();
+          const tier = media.dimensions && resolutionLabel(media.dimensions);
+          const native = tier === '4K' || (job.target === '2k' && tier === '2K');
+          if (!native) video = await this.restore(tools, media, job.target, this.directory(),
+            item.id, item.section === 'anime', task, progress);
+        }
         signal.throwIfAborted();
         result = { ...job, status: video ? 'ready' : 'native', video, error: null };
       } catch (error) {

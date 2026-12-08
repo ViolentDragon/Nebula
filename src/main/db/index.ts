@@ -4,7 +4,7 @@ import type { RepairedVideo } from '../player/video-repair';
 import type { VideoRepairEpisodeStatus, VideoRepairStatus, VideoRepairTarget } from '../../shared/video-repair';
 import type { VerifiedVodUpgrade } from '../sources/online-video';
 import { resolutionLabel } from '../sources/stream-quality';
-import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, DDL_V7, DDL_V8, DDL_V9, SCHEMA_VERSION, WORK_KEY } from './schema';
+import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, DDL_V7, DDL_V8, DDL_V9, DDL_V10, SCHEMA_VERSION, WORK_KEY } from './schema';
 import { TMDB_CREDENTIAL_KEY, type TmdbMetadata, type TmdbWork } from '../metadata/tmdb';
 import { NUMBERED_TITLE_PREFIX, parseMediaFile } from '../scan/namer';
 import type {
@@ -255,15 +255,18 @@ export interface Repository {
   updateSource(source: StorageSource): void;
   deleteSource(id: string): void;
   clearSourceItems(sourceId: string): void;
+  removeOnlineWorks(workKeys: readonly string[]): string[];
+  restoreOnlineWorks(workKeys: readonly string[]): string[];
+  restoreOnlineSourceWorks(sourceId: string): boolean;
   scheduleOnlineQualityRefresh(): void;
-  listVodQualityItems(sourceId: string, retryBefore: number): MediaItem[];
+  listVodQualityItems(sourceId: string, retryBefore: number, preferredItemId?: string): MediaItem[];
   getVodQuality(itemId: string): { checkedAt: number; upgrade: VerifiedVodUpgrade | null } | null;
   saveVodQuality(itemId: string, upgrade: VerifiedVodUpgrade | null): void;
   invalidateVodQuality(itemId: string): void;
   queueVideoRepair(itemId: string, target: VideoRepairTarget,
     options?: { retry?: boolean; priority?: number; expandSeries?: boolean }): void;
   getNextVideoRepair(preferredItemId?: string): StoredRepair | null;
-  listVideoRepairEpisodes(item: MediaItem): VideoRepairEpisodeStatus[];
+  listVideoRepairEpisodes(item: MediaItem, target?: VideoRepairTarget): VideoRepairEpisodeStatus[];
   finishVideoRepair(job: StoredRepair): void;
   listVideoRepairs(itemId: string): StoredRepair[];
   saveVideoRepair(job: StoredRepair): void;
@@ -275,7 +278,7 @@ export interface Repository {
   getItem(id: string): MediaItem | null;
   getItemsByIds(ids: string[]): MediaItem[];
   browse(query: BrowseQuery, workKeys?: readonly string[]): BrowseResult;
-  getSeries(key: string, onlineOnly?: boolean): { summary: SeriesSummary; items: MediaItem[] } | null;
+  getSeries(key: string, onlineOnly?: boolean, preferredSourceId?: string): { summary: SeriesSummary; items: MediaItem[] } | null;
   updateWorkGenres(workKey: string, genres: Genre[] | null): void;
   sectionCounts(): Array<{ section: LibrarySection; count: number }>;
   countItems(): number;
@@ -354,6 +357,7 @@ export function createRepository(file: string): Repository {
       if (currentVersion < 7) db.exec(DDL_V7);
       if (currentVersion < 8) db.exec(DDL_V8);
       if (currentVersion < 9) db.exec(DDL_V9);
+      if (currentVersion < 10) db.exec(DDL_V10);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       db.exec('COMMIT');
     } catch (err) {
@@ -441,6 +445,30 @@ export function createRepository(file: string): Repository {
       db.prepare('DELETE FROM items WHERE source_id = ?').run(sourceId);
     },
 
+    removeOnlineWorks(workKeys) {
+      return db.prepare(`
+        INSERT OR IGNORE INTO removed_online_works(work_key)
+        SELECT DISTINCT work_key FROM library_items WHERE missing = 0 AND ${ONLINE_SOURCE_SCOPE}
+          AND ${ONLINE_CATALOG_SCOPE.all} AND work_key IN (SELECT value FROM json_each(?))
+        RETURNING work_key
+      `).all(JSON.stringify(workKeys)).map(({ work_key }) => mustStr(work_key));
+    },
+
+    restoreOnlineWorks(workKeys) {
+      return db.prepare(`
+        DELETE FROM removed_online_works WHERE work_key IN (SELECT value FROM json_each(?)) RETURNING work_key
+      `).all(JSON.stringify(workKeys)).map(({ work_key }) => mustStr(work_key));
+    },
+
+    restoreOnlineSourceWorks(sourceId) {
+      return db.prepare(`
+        DELETE FROM removed_online_works WHERE work_key IN (
+          SELECT (${WORK_KEY}) FROM items WHERE source_id = ? AND missing = 0 AND ${ONLINE_SOURCE_SCOPE}
+        )
+        RETURNING work_key
+      `).all(sourceId).length > 0;
+    },
+
     scheduleOnlineQualityRefresh() {
       const key = 'onlineResolutionPolicyVersion';
       if (repo.getSetting(key) === 3) return;
@@ -450,12 +478,12 @@ export function createRepository(file: string): Repository {
       });
     },
 
-    listVodQualityItems(sourceId, retryBefore) {
+    listVodQualityItems(sourceId, retryBefore, preferredItemId) {
       return db.prepare(`
         SELECT library_items.* FROM library_items LEFT JOIN vod_quality ON vod_quality.item_id = library_items.id
         WHERE source_id = ? AND missing = 0 AND (checked_at IS NULL OR checked_at < ?)
-        ORDER BY COALESCE(season, 0) DESC, COALESCE(episode, 0) DESC, added_at DESC
-      `).all(sourceId, retryBefore).map(rowToItem);
+        ORDER BY (library_items.id = ?) DESC, COALESCE(season, 0) DESC, COALESCE(episode, 0) DESC, added_at DESC LIMIT 2
+      `).all(sourceId, retryBefore, preferredItemId ?? '').map(rowToItem);
     },
 
     getVodQuality(itemId) {
@@ -468,7 +496,7 @@ export function createRepository(file: string): Repository {
     saveVodQuality(itemId, upgrade) {
       db.prepare(`
         INSERT INTO vod_quality(item_id, checked_at, verified_resolution, stream)
-          SELECT id, ?, ?, ? FROM items WHERE id = ? AND missing = 0
+          SELECT id, ?, ?, ? FROM library_items WHERE id = ? AND missing = 0
         ON CONFLICT(item_id) DO UPDATE SET checked_at = excluded.checked_at, verified_resolution = excluded.verified_resolution,
           stream = excluded.stream
       `).run(Date.now(), upgrade ? resolutionLabel(upgrade.dimensions) : null, upgrade ? JSON.stringify(upgrade) : null, itemId);
@@ -481,7 +509,7 @@ export function createRepository(file: string): Repository {
     queueVideoRepair(itemId, target, { retry = false, priority = 0, expandSeries = false } = {}) {
       db.prepare(`
         INSERT INTO video_repairs(item_id, target, status, updated_at, priority, expand_series)
-          SELECT id, ?, 'queued', ?, ?, ? FROM items WHERE id = ? AND missing = 0
+          SELECT id, ?, 'queued', ?, ?, ? FROM library_items WHERE id = ? AND missing = 0
         ON CONFLICT(item_id, target) DO UPDATE SET
           status = CASE WHEN ? AND video_repairs.status = 'failed' THEN 'queued' ELSE video_repairs.status END,
           error = CASE WHEN ? AND video_repairs.status = 'failed' THEN NULL ELSE video_repairs.error END,
@@ -494,16 +522,16 @@ export function createRepository(file: string): Repository {
 
     getNextVideoRepair(preferredItemId) {
       const row = db.prepare(`
-        SELECT video_repairs.* FROM video_repairs JOIN items ON items.id = item_id
+        SELECT video_repairs.* FROM video_repairs JOIN library_items AS items ON items.id = item_id
           JOIN sources ON sources.id = items.source_id
         WHERE status = 'queued' AND items.missing = 0 AND sources.enabled = 1
-        ORDER BY (item_id = ? AND target = '4k') DESC,
+        ORDER BY (item_id = ?) DESC, (item_id = ? AND target = '4k') DESC,
           video_repairs.priority DESC, video_repairs.updated_at, COALESCE(items.season, 1) DESC, items.episode DESC LIMIT 1
-      `).get(preferredItemId ?? '');
+      `).get(preferredItemId ?? '', preferredItemId ?? '');
       return row ? rowToRepair(row) : null;
     },
 
-    listVideoRepairEpisodes(item) {
+    listVideoRepairEpisodes(item, target = '4k') {
       if (!item.seriesKey) return [];
       return db.prepare(`
         WITH ranked AS (
@@ -513,9 +541,9 @@ export function createRepository(file: string): Repository {
           FROM library_items WHERE series_key = ? AND missing = 0 AND ${ONLINE_SOURCE_SCOPE}
         )
         SELECT ranked.id, ranked.season, ranked.episode, COALESCE(video_repairs.status, 'waiting') AS status
-        FROM ranked LEFT JOIN video_repairs ON item_id = ranked.id AND target = '4k'
+        FROM ranked LEFT JOIN video_repairs ON item_id = ranked.id AND target = ?
         WHERE preference = 1 ORDER BY ${FIRST_EPISODE_ORDER}
-      `).all(item.id, item.seriesKey).map((row) => ({
+      `).all(item.id, item.seriesKey, target).map((row) => ({
         itemId: mustStr(row['id']),
         season: num(row['season']),
         episode: num(row['episode']),
@@ -699,7 +727,7 @@ export function createRepository(file: string): Repository {
           FROM preferred GROUP BY work_key
           ORDER BY ${orderCol} ${order}, title ASC, work_key ASC LIMIT ? OFFSET ?
         ) SELECT cards.*,
-          (SELECT MAX(i.episode) FROM items i JOIN playback p ON p.item_id = i.id
+          (SELECT MAX(i.episode) FROM library_items i JOIN playback p ON p.item_id = i.id
            WHERE i.series_key = cards.sk AND i.missing = 0 AND p.finished = 0${online ? ' AND ' + ONLINE_SOURCE_SCOPE : ''}) AS last_watched_episode,
           (SELECT s.poster_item_id FROM scoped s
            WHERE s.work_key = cards.work_key AND s.poster_item_id IS NOT NULL
@@ -741,16 +769,17 @@ export function createRepository(file: string): Repository {
       return { total, items, series: [] };
     },
 
-    getSeries(key, onlineOnly) {
+    getSeries(key, onlineOnly, preferredSourceId) {
       const scope = 'series_key = ? AND missing = 0' + (onlineOnly === true ? ' AND ' + ONLINE_SOURCE_SCOPE : '');
+      const sourcePreference = preferredSourceId ? '(source_id = ?) DESC, ' : '';
       const rows = db
         .prepare(
           `WITH ranked AS (
-             SELECT library_items.*, ROW_NUMBER() OVER (PARTITION BY ${EPISODE_KEY} ORDER BY ${FILE_PREFERENCE}) AS preference
+             SELECT library_items.*, ROW_NUMBER() OVER (PARTITION BY ${EPISODE_KEY} ORDER BY ${sourcePreference}${FILE_PREFERENCE}) AS preference
              FROM library_items WHERE ${scope}
            ) SELECT * FROM ranked WHERE preference = 1 ORDER BY ${FIRST_EPISODE_ORDER}`,
         )
-        .all(key)
+        .all(...(preferredSourceId ? [preferredSourceId, key] : [key]))
         .map(rowToItem);
       if (rows.length === 0) return null;
       const first = rows[0]!;
@@ -759,10 +788,10 @@ export function createRepository(file: string): Repository {
                                MAX(display_overview) AS overview, MAX(display_rating) AS rating,
                                MAX(added_at) AS added_at, GROUP_CONCAT(DISTINCT source_id) AS source_ids
                                FROM library_items WHERE ${scope}`).get(key);
-      const posterItemId = db.prepare(`SELECT poster_item_id FROM items
+      const posterItemId = db.prepare(`SELECT poster_item_id FROM library_items
         WHERE ${scope} AND poster_item_id IS NOT NULL
         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, poster_item_id LIMIT 1`).get(key, first.id);
-      const genres = db.prepare(`SELECT DISTINCT value FROM items JOIN json_each(items.genres)
+      const genres = db.prepare(`SELECT DISTINCT value FROM library_items JOIN json_each(library_items.genres)
                                  WHERE ${scope}`).all(key).map((row) => row['value']);
       const override = db.prepare('SELECT genres FROM work_genres WHERE work_key = ?').get(`series:${key}`);
       const summary: SeriesSummary = {
@@ -787,7 +816,7 @@ export function createRepository(file: string): Repository {
     },
 
     updateWorkGenres(workKey, genres) {
-      if (!db.prepare(`SELECT 1 FROM items WHERE missing = 0 AND ${WORK_KEY} = ? LIMIT 1`).get(workKey)) {
+      if (!db.prepare(`SELECT 1 FROM library_items WHERE missing = 0 AND work_key = ? LIMIT 1`).get(workKey)) {
         throw new Error('作品已移除或尚未入库');
       }
       if (genres === null) {
@@ -801,13 +830,13 @@ export function createRepository(file: string): Repository {
 
     sectionCounts() {
       return db
-        .prepare('SELECT section, COUNT(*) AS c FROM items WHERE missing = 0 GROUP BY section')
+        .prepare('SELECT section, COUNT(*) AS c FROM library_items WHERE missing = 0 GROUP BY section')
         .all()
         .map((r) => ({ section: mustStr(r['section'], 'other') as LibrarySection, count: mustNum(r['c']) }));
     },
 
     countItems() {
-      return mustNum(db.prepare('SELECT COUNT(*) AS c FROM items WHERE missing = 0').get()?.['c']);
+      return mustNum(db.prepare('SELECT COUNT(*) AS c FROM library_items WHERE missing = 0').get()?.['c']);
     },
 
     updateItemMeta(id, meta) {
@@ -871,7 +900,7 @@ export function createRepository(file: string): Repository {
         .prepare(
           `SELECT * FROM (
              SELECT p.*, ROW_NUMBER() OVER (PARTITION BY COALESCE(i.series_key, i.id) ORDER BY p.updated_at DESC) AS preference
-             FROM playback p JOIN items i ON i.id = p.item_id
+             FROM playback p JOIN library_items i ON i.id = p.item_id
              WHERE p.finished = 0 AND p.position > 20 AND i.missing = 0
            ) WHERE preference = 1 ORDER BY updated_at DESC LIMIT ?`,
         )
@@ -898,8 +927,8 @@ export function createRepository(file: string): Repository {
     listTmdbWorks(sourceIds, retryBefore) {
       return db.prepare(`
         WITH works AS (
-          SELECT ${WORK_KEY} AS work_key, series_key, MIN(COALESCE(series_title, title)) AS title, MIN(year) AS year
-          FROM items
+          SELECT work_key, series_key, MIN(COALESCE(series_title, title)) AS title, MIN(year) AS year
+          FROM library_items
           WHERE missing = 0 AND section IN ('movie', 'tv', 'anime') AND (
             ? IS NULL OR source_id IN (SELECT value FROM json_each(?))
           )

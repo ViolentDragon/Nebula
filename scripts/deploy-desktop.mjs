@@ -6,10 +6,11 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync,
 import { execFileSync } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tagForPackageVersion } from './release-version.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-const source = join(root, 'release', `v${version}`, 'win-unpacked');
+const source = join(root, 'release', tagForPackageVersion(version), 'win-unpacked');
 const desktop = join(root, 'release', 'desktop');
 const configuredDestination = process.env['NEBULA_DESKTOP_DIR'];
 

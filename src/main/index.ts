@@ -46,7 +46,7 @@ import { createAliyunQrLogin } from './sources/aliyun-qr';
 import { parentOf, type StorageProvider } from './sources/types';
 import { scanSource } from './scan/scanner';
 import { listSourceDirectory, validateScanScope } from './scan/scope';
-import { AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS, VIDEO_EXTS } from './scan/namer';
+import { AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS, VIDEO_EXTS, seasonFromTitle } from './scan/namer';
 import { locateMpv } from './player/locate';
 import { detectExternalPlayers, migrateLegacyCommand, resolveExternalLaunch, splitArgs } from './player/external';
 import { MpvController } from './player/mpv';
@@ -87,7 +87,7 @@ interface VodPlaybackSession {
   scrape: AbortController;
   manualScrape?: boolean;
   lookup?: Promise<void>;
-  loaded: boolean;
+  routesCheckedAt?: number;
   quality?: VodQualityProgress;
   switching?: VodSwitchProgress;
   failedRoutes: Set<string>;
@@ -435,18 +435,35 @@ async function openVodTitle(reference: VodReference, title: string): Promise<Vod
   };
   if (!existing) repo.insertSource(source);
 
-  try {
-    if (!scanning.has(source.id) && Date.now() - (source.lastScanAt ?? 0) > 30_000) {
-      const summary = await runScan(source.id);
-      if (summary.error && !existing) throw new Error(summary.error);
+  const requestedSeason = seasonFromTitle(title.normalize('NFKC')).season;
+  const readEpisodes = () => repo.browse({ sourceId: source.id, group: 'item', limit: 5000, sort: 'episode', order: 'asc' }).items;
+  const restoreVisibility = () => {
+    if (repo.restoreOnlineSourceWorks(source.id)) {
+      repairQueue?.start();
+      broadcast(IPC.evLibrary, { reason: 'online-visibility' });
     }
-    const items = repo.browse({ sourceId: source.id, group: 'item', limit: 5000, sort: 'episode', order: 'asc' }).items;
-    const first = items[0];
+  };
+  try {
+    if (existing) restoreVisibility();
+    let items = existing ? readEpisodes() : [];
+    const missingSeason = requestedSeason !== null && items.some((item) => item.seriesKey)
+      && !items.some((item) => item.season === requestedSeason);
+    if (!scanning.has(source.id) && (missingSeason || Date.now() - (source.lastScanAt ?? 0) > 30_000)) {
+      const scan = await runScan(source.id);
+      if (scan.error && (!existing || missingSeason)) throw new Error(scan.error);
+      restoreVisibility();
+      items = readEpisodes();
+    }
+    const first = items.find((item) => item.season !== null && item.season === requestedSeason) ?? items[0];
     if (!first) throw new Error(scanning.has(source.id) ? '片源正在读取，请稍候重试' : '该片源暂无可播放的分集');
     if (!first.seriesKey) return { kind: 'item', item: first };
-    const summary = repo.browse({ sourceId: source.id, group: 'series', limit: 1 }).series[0];
-    if (!summary) throw new Error('未能读取剧集信息');
-    return { kind: 'series', summary, items };
+    if (requestedSeason !== null && first.season !== requestedSeason) {
+      throw new Error(scanning.has(source.id) ? '片源正在读取，请稍候重试' : `该片源未返回第 ${requestedSeason} 季的分集`);
+    }
+    const series = repo.getSeries(first.seriesKey, true, source.id);
+    if (!series) throw new Error('未能读取剧集信息');
+    const initialSeason = requestedSeason ?? (items.every((item) => item.season === first.season) ? first.season ?? 1 : undefined);
+    return { kind: 'series', ...series, initialSeason };
   } catch (error) {
     if (!existing && !scanning.has(source.id)) {
       repo.deleteSource(source.id);
@@ -710,7 +727,7 @@ async function playWithBuiltin(
         request, item, reference: config.vod, currentId: 'original',
         routes: [{ id: 'original', name: vodSourceName(config.vod) ?? source.name, paths: [item.path], confirmedEdition: true }],
         verifiedRoutes: new Map([['original', resolved]]), failedRoutes: new Set(),
-        cancel: new AbortController(), scrape: new AbortController(), loaded: false,
+        cancel: new AbortController(), scrape: new AbortController(),
       };
       void loadVodRoutes(vodPlayback).catch(() => undefined);
     }
@@ -800,7 +817,7 @@ function availableRepairTools() {
   for (const root of roots) {
     const video2x = join(root, 'video2x', 'video2x.exe');
     const ffmpeg = join(root, 'ffmpeg.exe');
-    if (existsSync(video2x) && existsSync(ffmpeg)) return { video2x, ffmpeg };
+    if (existsSync(video2x) && existsSync(ffmpeg)) return { video2x, ffmpeg, anime4kShader: bundledAnime4kShader };
   }
   return null;
 }
@@ -811,7 +828,7 @@ function addVideoRepairChoices(session: VodPlaybackSession): void {
     if (job.status !== 'ready' || !job.video || !existsSync(job.video.path)) continue;
     const resolution = job.target.toUpperCase();
     if (!session.routes.some((route) => route.id === id)) {
-      session.routes.push({ id, name: 'Real-ESRGAN 修复', paths: [], resolution, restored: true });
+      session.routes.push({ id, name: 'AI 修复', paths: [], resolution, restored: true });
     }
     session.verifiedRoutes.set(id, { url: job.video.path, headers: {} });
   }
@@ -856,7 +873,9 @@ function cancelVodPlayback(): void {
 
 function loadVodRoutes(session: VodPlaybackSession, refresh = false): Promise<void> {
   if (session.lookup) return session.lookup;
-  if (session.loaded && !refresh) return Promise.resolve();
+  if (!refresh && session.routesCheckedAt !== undefined && Date.now() - session.routesCheckedAt < 120_000) {
+    return Promise.resolve();
+  }
   const signal = AbortSignal.any([session.cancel.signal, AbortSignal.timeout(6500)]);
   session.lookup = findVodPlaybackRoutes(session.item, session.reference, electronFetch, signal).then((alternates) => {
     session.cancel.signal.throwIfAborted();
@@ -868,7 +887,7 @@ function loadVodRoutes(session: VodPlaybackSession, refresh = false): Promise<vo
           !updated.some(({ id }) => id === route.id)) updated.push(route);
     }
     session.routes = [primary!, ...updated];
-    session.loaded = true;
+    session.routesCheckedAt = Date.now();
   }).finally(() => { session.lookup = undefined; });
   return session.lookup;
 }
@@ -883,7 +902,7 @@ function startVodScrape(session: VodPlaybackSession, current: MpvController, ori
   session.scrape = new AbortController();
   session.manualScrape = manual;
   session.quality = { phase: 'searching' };
-  void discoverVodQuality(session, current, original, session.scrape.signal, manual);
+  void discoverVodQuality(session, current, original, session.scrape.signal);
 }
 
 function cancelVodScrape(session: VodPlaybackSession, current: MpvController): boolean {
@@ -899,17 +918,16 @@ async function discoverVodQuality(
   current: MpvController,
   original: VideoDimensions,
   signal: AbortSignal,
-  refresh: boolean,
 ): Promise<void> {
   try {
-    await loadVodRoutes(session, refresh);
+    await loadVodRoutes(session);
     signal.throwIfAborted();
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     const [primary] = session.routes;
     const candidates = session.routes.filter(({ id }) => id !== 'original' && id !== session.currentId);
     const originalVariant = primary?.paths.some((path) => /\.m3u8\/?(?:[?#]|$)/i.test(path));
     if (primary && originalVariant && session.currentId !== 'original:hd' && !candidates.some(({ id }) => id === 'original:hd')) {
-      candidates.push({ ...primary, id: 'original:hd', name: primary.name + ' · 高清档' });
+      candidates.unshift({ ...primary, id: 'original:hd', name: primary.name + ' · 高清档' });
     }
     const upgrade = await findNativeVodUpgrade(candidates, getVodProvider(session.item, current), original, deadline);
     const state = current.getState();
@@ -1611,6 +1629,20 @@ function registerIpc(): void {
   handle(IPC.libraryContinue, (payload: { limit?: number }) => repo.continueWatching(payload?.limit ?? 12));
   handle(IPC.libraryItem, (payload: { id: string }) => repo.getItem(payload.id));
   handle(IPC.libraryArtwork, (payload: { id: string }) => libraryArtwork(payload.id));
+  handle(IPC.libraryOnlineVisibility, (payload: { action: 'remove' | 'restore'; workKeys: string[] }) => {
+    if (!payload || (payload.action !== 'remove' && payload.action !== 'restore') ||
+        !Array.isArray(payload.workKeys) || !payload.workKeys.length || payload.workKeys.length > 1000 ||
+        payload.workKeys.some((key) => typeof key !== 'string' || !key.trim() || key.length > 2048)) {
+      throw new Error('请选择有效的在线作品');
+    }
+    const changed = payload.action === 'remove' ? repo.removeOnlineWorks(payload.workKeys) : repo.restoreOnlineWorks(payload.workKeys);
+    if (changed.length) {
+      if (payload.action === 'remove') repairQueue?.pauseRemovedWork();
+      else repairQueue?.start();
+      broadcast(IPC.evLibrary, { reason: 'online-visibility' });
+    }
+    return changed;
+  });
   handle(IPC.libraryGenresUpdate, (payload: { workKey: string; genres: Genre[] | null }) => {
     if (payload.genres !== null && !Array.isArray(payload.genres)) throw new Error('题材格式无效');
     repo.updateWorkGenres(payload.workKey, payload.genres);
@@ -1658,10 +1690,12 @@ function registerIpc(): void {
   });
 
   handle(IPC.videoRepairTools, () => ({ available: Boolean(availableRepairTools()) }));
-  handle(IPC.videoRepairProgress, (payload: { itemId: string }) => {
+  handle(IPC.videoRepairProgress, (payload: { itemId: string; target?: VideoRepairTarget }) => {
+    const target = payload?.target ?? '4k';
+    if (!VIDEO_REPAIR_TARGETS.includes(target)) throw new Error('修复清晰度无效');
     const item = requireItem(payload?.itemId);
     if (requireSource(item.sourceId).kind !== 'online') return null;
-    return repairQueue?.getProgress(item) ?? null;
+    return repairQueue?.getProgress(item, target) ?? null;
   });
   handle(IPC.videoRepairQueue, (payload: { itemId: string; target: VideoRepairTarget }) => {
     const item = requireItem(payload?.itemId);

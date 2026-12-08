@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { VodLibraryScraper } from '../src/main/sources/vod-library-scraper';
 import { test } from 'node:test';
 import type { MediaItem, OnlineSourceConfig, StorageSource } from '../src/shared/types';
 import { FAVORITE_REFRESH_INTERVAL } from '../src/shared/favorites';
@@ -33,7 +37,7 @@ const media = async (item: MediaItem) => ({ url: item.path, headers: {} });
 async function waitFor(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 2000;
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error('等待 4K 队列状态超时');
+    if (Date.now() > deadline) throw new Error('等待修复队列状态超时');
     await delay(10);
   }
 }
@@ -166,6 +170,50 @@ test('播放中的分集优先完成 4K，再排入同一作品的未处理分�
   }
 });
 
+test('同一分集的 2K 与 4K 使用独立的排队、实时进度及完结计数', async () => {
+  const repo = createRepository(':memory:');
+  const item = episode('selected', 1);
+  repo.insertSource(source);
+  repo.upsertItems([item]);
+  let finishFourK = () => {};
+  let finishTwoK = () => {};
+  const fourK = new Promise<void>((resolve) => { finishFourK = resolve; });
+  const twoK = new Promise<void>((resolve) => { finishTwoK = resolve; });
+  const queue = new VideoRepairQueue(repo, tools, () => '.', media, () => {}, () => {},
+    async (_tools, _media, target, _directory, _id, _anime, _signal, onProgress) => {
+      const operation = target === '4k' ? fourK : twoK;
+      onProgress?.(target === '4k' ? { phase: 'downloading', percent: 49 } : { phase: 'enhancing', percent: 36 });
+      await operation;
+      return null;
+    });
+  try {
+    queue.enqueue(item.id, '4k');
+    queue.enqueue(item.id, '2k');
+    await waitFor(() => queue.getProgress(item, '4k').active?.progress.percent === 49);
+    const queued = queue.getProgress(item, '2k');
+    assert.equal(queued.current?.status, 'queued');
+    assert.equal(queued.runningTarget, '4k');
+    assert.equal(queued.active, null);
+    assert.equal(queued.series?.queued, 1);
+
+    finishFourK();
+    await waitFor(() => queue.getProgress(item, '2k').active?.progress.percent === 36);
+    assert.equal(queue.getProgress(item, '2k').current?.status, 'running');
+    assert.equal(queue.getProgress(item, '4k').active, null);
+    assert.equal(queue.getProgress(item, '4k').series?.completed, 1);
+    assert.equal(queue.getProgress(item, '2k').series?.completed, 0);
+
+    finishTwoK();
+    await waitFor(() => queue.getProgress(item, '2k').series?.completed === 1);
+    assert.equal(queue.getProgress(item, '2k').runningTarget, null);
+  } finally {
+    finishFourK();
+    finishTwoK();
+    queue.dispose();
+    repo.close();
+  }
+});
+
 test('应用重开后恢复当前集 4K 任务并继续排入其余分集', async () => {
   const repo = createRepository(':memory:');
   const selected = episode('selected', 2);
@@ -185,6 +233,100 @@ test('应用重开后恢复当前集 4K 任务并继续排入其余分集', asyn
     assert.equal(repo.listVideoRepairs(selected.id)[0]?.status, 'native');
     assert.equal(queue.getProgress(selected).series?.completed, 2);
   } finally {
+    queue.dispose();
+    repo.close();
+  }
+});
+
+test('播放集的高清核验可以打断后台慢探测，暂停任务随后继续', async () => {
+  const repo = createRepository(':memory:');
+  repo.insertSource(source);
+  const playing = episode('urgent', 1);
+  const background = episode('background', 2);
+  repo.upsertItems([playing, background]);
+  const started: string[] = [];
+  const completed: string[] = [];
+  const fetcher: typeof fetch = async () => assert.fail('已是 4K 时不需要查询目录');
+  const provider = new OnlineVideoProvider(source.config as OnlineSourceConfig, source.name, fetcher,
+    async ({ url }, signal) => {
+      started.push(url);
+      if (started.length === 1) {
+        await delay(30_000, undefined, { signal }).catch(() => undefined);
+        return null;
+      }
+      return { width: 3840, height: 2160 };
+    });
+  const scraper = new VodLibraryScraper(repo, () => provider, fetcher,
+    (itemId) => completed.push(itemId), (error) => assert.fail(String(error)));
+  try {
+    scraper.enqueue(source.id);
+    await waitFor(() => started.length === 1);
+    assert.equal(started[0], background.path);
+    scraper.enqueue(source.id, playing.id);
+    await waitFor(() => completed.length === 2);
+    assert.deepEqual(completed, [playing.id, background.id]);
+    assert.deepEqual(started, [background.path, playing.path, background.path]);
+  } finally {
+    scraper.cancel();
+    repo.close();
+  }
+});
+
+test('2K 优先复用同一集的已修复 4K 文件，源站离线也可以生成', async () => {
+  const repo = createRepository(':memory:');
+  const item = episode('selected', 1);
+  repo.insertSource(source);
+  repo.upsertItems([item]);
+  const folder = mkdtempSync(join(tmpdir(), 'nebula-reuse-test-'));
+  const fourK = join(folder, 'already-restored.mkv');
+  writeFileSync(fourK, 'test fixture');
+  const calls: Array<{ path: string; useRepaired4k: boolean | undefined }> = [];
+  repo.queueVideoRepair(item.id, '4k');
+  repo.finishVideoRepair({ ...repo.listVideoRepairs(item.id)[0]!, status: 'ready', error: null,
+    video: { path: fourK, width: 3840, height: 2160 } });
+  const queue = new VideoRepairQueue(repo, tools, () => folder,
+    async () => assert.fail('使用 4K 缓存时不应重复请求源站'), () => {}, () => {},
+    async (_tools, media, _target, _directory, _id, _anime, _signal, _onProgress, useRepaired4k) => {
+      calls.push({ path: media.url, useRepaired4k });
+      return { path: join(folder, 'small.mkv'), width: 2560, height: 1440 };
+    });
+  try {
+    queue.enqueue(item.id, '2k');
+    await waitFor(() => queue.getProgress(item, '2k').current?.status === 'ready');
+    assert.deepEqual(calls, [{ path: fourK, useRepaired4k: true }]);
+    assert.equal(queue.getProgress(item, '4k').current?.status, 'ready');
+  } finally {
+    queue.dispose();
+    repo.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+
+test('当前集的 4K 完成后先做同一集的 2K，再处理其他分集', async () => {
+  const repo = createRepository(':memory:');
+  const current = episode('current', 106);
+  const background = episode('background', 107);
+  repo.insertSource(source);
+  repo.upsertItems([current, background]);
+  const started: string[] = [];
+  let finishCurrent = () => {};
+  const waitForCurrent = new Promise<void>((resolve) => { finishCurrent = resolve; });
+  const queue = new VideoRepairQueue(repo, tools, () => '.', media, () => {}, () => {},
+    async (_tools, _media, target, _directory, id) => {
+      started.push(id + ':' + target);
+      if (id === current.id && target === '4k') await waitForCurrent;
+      return null;
+    });
+  try {
+    queue.enqueuePlayback(current);
+    queue.enqueue(current.id, '2k');
+    repo.queueVideoRepair(background.id, '4k', { priority: 10 });
+    finishCurrent();
+    await waitFor(() => repo.listVideoRepairs(background.id)[0]?.status === 'native');
+    assert.deepEqual(started, ['current:4k', 'current:2k', 'background:4k']);
+  } finally {
+    finishCurrent();
     queue.dispose();
     repo.close();
   }

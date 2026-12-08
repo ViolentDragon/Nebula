@@ -3,21 +3,10 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { windowsExecutables } from './release-assets.mjs';
+import { compareVersions, tagForPackageVersion, versionParts } from './release-version.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const releaseDir = join(root, 'release');
-
-export function versionParts(value) {
-  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(value);
-  return match?.slice(1).map(BigInt);
-}
-
-export function compareVersions(a, b) {
-  for (let index = 0; index < a.length; index++) {
-    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
-  }
-  return 0;
-}
 
 export function localReleaseTags(release) {
   return readdirSync(release, { withFileTypes: true })
@@ -156,14 +145,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     await withReleaseLock(() => {
       const syncDesktop = args.every((arg) => ['--dir', '--publish=never'].includes(arg));
       const { version, productName } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-      if (syncDesktop) {
-        checkLatestVersion(releaseDir, version);
-        if (existsSync(join(releaseDir, 'v' + version, 'android', 'Nebula-Android.apk'))) {
-          throw new Error('此版本已完成归档，请使用 update-release.cmd --package-only 构建下一版');
-        }
+      if (!syncDesktop) return buildWindows(args);
+      const tag = tagForPackageVersion(version);
+      const output = join(releaseDir, tag);
+      checkLatestVersion(releaseDir, version);
+      if (existsSync(join(output, 'android', 'Nebula-Android.apk'))) {
+        throw new Error('此版本已完成归档，请使用 update-release.cmd --package-only 构建下一版');
       }
-      buildWindows(args);
-      if (syncDesktop) maintainLocalRelease(releaseDir, version, productName, { directoryOnly: args.includes('--dir') });
+      buildWindows([...args, '--config.directories.output=' + output]);
+      maintainLocalRelease(releaseDir, tag.slice(1), productName, { directoryOnly: args.includes('--dir') });
     });
   } catch (error) {
     console.error('[pack] ' + error.message);

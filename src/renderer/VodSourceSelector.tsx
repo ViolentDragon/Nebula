@@ -9,41 +9,48 @@ const repairPhases = {
   preparing: '正在检查片源',
   downloading: '正在读取完整视频',
   enhancing: '正在进行 AI 修复',
-  encoding: '正在生成 4K 文件',
+  encoding: '正在生成修复文件',
   verifying: '正在核验输出文件',
 };
 
 const repairStatuses = {
   queued: '本集已排队',
   running: '本集正在处理',
-  ready: '本集 4K 修复已完成',
-  native: '本集已有原生 4K',
+  ready: '本集修复已完成',
+  native: '本集已达到目标画质',
   failed: '本集修复失败',
 };
 
-function RepairProgress({ overview, itemId }: { overview: VideoRepairOverview; itemId: string }) {
-  const { available, active, current, series } = overview;
+function RepairProgress({ target, overview, itemId }: {
+  target: VideoRepairTarget;
+  overview: VideoRepairOverview;
+  itemId: string;
+}) {
+  const { available, active, current, runningTarget, series } = overview;
+  const title = target.toUpperCase() + ' 修复进度';
   const phase = active?.progress.phase;
   const percent = active?.progress.percent;
   const activeLabel = active?.itemId === itemId ? '本集' : active?.episode == null ? '其他分集'
     : '第 ' + (active.season ?? 1) + ' 季 · 第 ' + active.episode + ' 集';
-  return <div className="vod-settings__repair" aria-label="4K 修复进度">
-    <strong>4K 修复进度</strong>
-    <small>{current ? repairStatuses[current.status] : '本集待处理'}{current?.error ? ' · ' + current.error : ''}</small>
-    {!available ? <small>需要 Video2X 和 FFmpeg 才能开始修复。</small> : null}
+  const waitingFor = current?.status === 'queued' && runningTarget && runningTarget !== target
+    ? ' · 当前正在处理 ' + runningTarget.toUpperCase() : '';
+  return <section className="vod-settings__repair" aria-label={title}>
+    <strong>{title}</strong>
+    <small>{current ? repairStatuses[current.status] : '本集待处理'}{waitingFor}
+      {current?.error ? ' · ' + current.error : ''}</small>
     {available && phase ? <div className="vod-settings__metric">
       <small>{activeLabel} · {repairPhases[phase]}{percent != null ? ' · ' + percent + '%' : ''}</small>
-      <progress max={100} value={percent ?? undefined} aria-label={activeLabel + ' · ' + repairPhases[phase]} />
+      <progress max={100} value={percent ?? undefined} aria-label={title + ' · ' + activeLabel + ' · ' + repairPhases[phase]} />
     </div> : null}
-    {series ? <div className="vod-settings__metric">
+    {series && (target === '4k' || series.waiting < series.total) ? <div className="vod-settings__metric">
       <small>整剧已完成 {series.completed}/{series.total} 集
         {series.queued ? ' · 排队 ' + series.queued + ' 集' : ''}
         {series.waiting ? ' · 待排队 ' + series.waiting + ' 集' : ''}
         {series.failed ? ' · 失败 ' + series.failed + ' 集' : ''}
       </small>
-      <progress max={series.total} value={series.completed} aria-label="整剧 4K 修复进度" />
+      <progress max={series.total} value={series.completed} aria-label={'整剧 ' + title} />
     </div> : null}
-  </div>;
+  </section>;
 }
 
 function VodSourceSelector({ itemId, playing, switching, controlsLocked, canRetryCurrent, currentSourceId, quality, repairs }: {
@@ -166,7 +173,7 @@ export function VodSourceSettings({ item, episode, player, onContinue }: {
   onContinue?: () => void;
 }) {
   const itemId = item?.id;
-  const [progress, setProgress] = useState<VideoRepairOverview | null>(null);
+  const [progress, setProgress] = useState<Record<VideoRepairTarget, VideoRepairOverview | null> | null>(null);
   const [progressError, setProgressError] = useState(false);
 
   useEffect(() => {
@@ -175,9 +182,12 @@ export function VodSourceSettings({ item, episode, player, onContinue }: {
     let timer: number | undefined;
     const poll = async () => {
       try {
-        const result = await call<VideoRepairOverview | null>(IPC.videoRepairProgress, { itemId });
+        const [twoK, fourK] = await Promise.all([
+          call<VideoRepairOverview | null>(IPC.videoRepairProgress, { itemId, target: '2k' }),
+          call<VideoRepairOverview | null>(IPC.videoRepairProgress, { itemId, target: '4k' }),
+        ]);
         if (cancelled) return;
-        setProgress(result);
+        setProgress({ '2k': twoK, '4k': fourK });
         setProgressError(false);
       } catch {
         if (cancelled) return;
@@ -211,8 +221,12 @@ export function VodSourceSettings({ item, episode, player, onContinue }: {
         canRetryCurrent={player.status === 'error' || player.pausedForCache || player.status === 'loading'}
         currentSourceId={player.vodSourceId} quality={player.vodQuality} repairs={player.videoRepairs} /> :
         <p className="muted">播放此影片时可以切换片源、刮削或生成修复文件。</p>}
-      {progressError ? <p className="muted" role="status">暂时无法读取修复进度。</p>
-        : progress ? <RepairProgress overview={progress} itemId={item.id} /> : null}
+      {progressError ? <p className="muted" role="status">暂时无法读取修复进度。</p> : null}
+      {progress ? VIDEO_REPAIR_TARGETS.map((target) => {
+        const overview = progress[target];
+        return overview ? <RepairProgress key={target} target={target} overview={overview} itemId={item.id} /> : null;
+      }) : null}
+      {progress?.['2k']?.available === false ? <small>需要 Video2X 和 FFmpeg 才能开始修复。</small> : null}
     </div> : <p className="muted">开始播放一部在线影片后，可在这里切换片源、刮削高清源和查看修复进度。</p>}
   </section>;
 }

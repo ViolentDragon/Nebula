@@ -128,7 +128,7 @@ function mediaNumber(text: string): number {
   return total + digit;
 }
 
-function seasonFromTitle(raw: string): { title: string; season: number | null } {
+export function seasonFromTitle(raw: string): { title: string; season: number | null } {
   const match = raw.match(SEASON_MARKER);
   if (!match || match.index === undefined) return { title: cleanTitle(raw), season: null };
   const before = cleanTitle(raw.slice(0, match.index));

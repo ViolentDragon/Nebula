@@ -55,7 +55,7 @@ type GenreFilter = Genre | 'untagged' | '';
 type GenreEditTarget = { workKey: string; title: string; genres: Genre[] };
 type SeriesData = { summary: SeriesSummary; items: MediaItem[] };
 type ResumePoint = { item: MediaItem; position: number };
-type SeriesPageData = SeriesData & { resume?: ResumePoint };
+type SeriesPageData = SeriesData & { resume?: ResumePoint; initialSeason?: number };
 type WatchSelection = { item: MediaItem; series: SeriesData | null };
 type EpisodeOrder = 'asc' | 'desc';
 type EpisodeSort = { order: EpisodeOrder; onChange: (order: EpisodeOrder) => void };
@@ -171,6 +171,7 @@ export default function App() {
   const [notice, notify] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [libraryVersion, setLibraryVersion] = useState(0);
+  const [loadedBrowseKey, setLoadedBrowseKey] = useState('');
   const [continueVersion, setContinueVersion] = useState(0);
   const [continueLoading, setContinueLoading] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
@@ -204,6 +205,7 @@ export default function App() {
   const isCatalog = isOnline || nav === 'all' || nav === 'movie' || nav === 'tv' || nav === 'anime';
   const hasLibrary = nav !== 'settings' && nav !== 'continue' && nav !== 'favorites' && !isLive;
   const catalogTools = hasLibrary && !detail && !subpage && !watching;
+  const browseKey = JSON.stringify([nav, sort, page, search.trim(), genre]);
   const scanning = scan && !['done', 'cancelled', 'error'].includes(scan.phase);
   const canScan = sources.some((source) => source.enabled && source.config.scanScope?.mode !== 'pending');
 
@@ -315,12 +317,13 @@ export default function App() {
       }
       setEntries(res.entries ?? res.items.map((item) => ({ kind: 'item', item })));
       setTotal(res.total);
+      setLoadedBrowseKey(browseKey);
     } catch (err) {
       if (request === libraryRequest.current) setLibraryError(err instanceof Error ? err.message : String(err));
     } finally {
       if (request === libraryRequest.current) setLoading(false);
     }
-  }, [nav, sort, isCatalog, search, genre, page]);
+  }, [nav, sort, isCatalog, search, genre, page, browseKey]);
 
   const loadContinue = useCallback(async () => {
     setContinueLoading(true);
@@ -383,7 +386,7 @@ export default function App() {
     if (nav !== 'favorites' || isBrowserPreview) return;
     void loadFavorites();
     return api.on<{ reason: string }>(IPC.evLibrary, ({ reason }) => {
-      if (reason === 'scan-done' || reason === 'tmdb-sync') void loadFavorites();
+      if (reason === 'scan-done' || reason === 'tmdb-sync' || reason === 'online-visibility') void loadFavorites();
     });
   }, [nav, loadFavorites]);
 
@@ -437,6 +440,7 @@ export default function App() {
         return;
       }
       refreshLibrary();
+      if (reason === 'online-visibility') setContinueVersion((v) => v + 1);
       if (reason === 'source-added' || reason === 'scan-done') void loadSources();
     });
     return () => {
@@ -627,7 +631,7 @@ export default function App() {
       if (request !== detailRequest.current) return;
       if (result.kind === 'series') {
         detailReturn.current = origin;
-        setDetail({ summary: result.summary, items: result.items });
+        setDetail({ summary: result.summary, items: result.items, initialSeason: result.initialSeason });
       } else {
         openSubpage({ kind: 'movie', item: result.item });
       }
@@ -850,6 +854,7 @@ export default function App() {
             )} />
         ) : detail ? (
           <SeriesDetail
+            key={detail.summary.key + ':' + (detail.initialSeason ?? detail.resume?.item.id ?? '')}
             data={detail}
             episodeSort={episodeSort}
             favoriteAction={favoriteButton('series:' + detail.summary.key, detail.summary.title)}
@@ -903,7 +908,7 @@ export default function App() {
         ) : (
           <LibraryView key={nav} home={nav === 'all'} video={isCatalog} label={navLabel} entries={entries} sourceKinds={sourceKinds}
             favoriteButton={favoriteButton}
-            online={isOnline}
+            online={isOnline} selectionScope={loadedBrowseKey === browseKey ? browseKey : null}
             sourceCount={isOnline ? sources.filter((source) => source.kind === 'online' && source.enabled).length : sources.length}
             total={total} loading={loading} error={libraryError} search={search} genre={genre} page={page} busy={busy}
             onlineSearch={!isBrowserPreview && isCatalog && search.trim() ? <OnlineSearchResults key={search.trim()}
@@ -1055,12 +1060,13 @@ function LoadingCards({ portrait = false }: { portrait?: boolean }) {
   </div>;
 }
 
-function LibraryView({ home, video, online, onlineSearch, label, entries, sourceKinds, favoriteButton, total, loading, error, search, genre, page, busy, sourceCount, detailPending,
+function LibraryView({ home, video, online, onlineSearch, selectionScope, label, entries, sourceKinds, favoriteButton, total, loading, error, search, genre, page, busy, sourceCount, detailPending,
   onRetry, onGenre, onClear, onPage, onOpenSeries, onOpenMovie, onOpenItem, onEdit, onAddSource, onSources }: {
   home: boolean;
   video: boolean;
   online: boolean;
   onlineSearch?: ReactNode;
+  selectionScope: string | null;
   label: string;
   entries: CatalogEntry[];
   sourceKinds: ReadonlyMap<string, SourceKind>;
@@ -1086,6 +1092,48 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
   onSources: () => void;
 }) {
   const results = useRef<HTMLDivElement>(null);
+  const [selection, setSelection] = useState<Set<string> | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [recentlyRemoved, setRecentlyRemoved] = useState<string[]>([]);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const allowBatchRemove = online && !isBrowserPreview;
+  const selecting = allowBatchRemove && selectionScope !== null && selection !== null;
+  const visibleKeys = entries.flatMap(({ workKey }) => workKey ? [workKey] : []);
+  const selectedKeys = selecting ? visibleKeys.filter((key) => selection.has(key)) : [];
+  const allSelected = visibleKeys.length > 0 && selectedKeys.length === visibleKeys.length;
+  const batchDisabled = updating || loading || selectionScope === null || Boolean(error);
+
+  useLayoutEffect(() => {
+    setSelection(null);
+    setConfirming(false);
+    setBatchError(null);
+  }, [selectionScope]);
+
+  const toggleWork = (key: string) => {
+    setSelection((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const changeVisibility = async (action: 'remove' | 'restore', workKeys: string[]) => {
+    setUpdating(true);
+    setBatchError(null);
+    try {
+      const changed = await call<string[]>(IPC.libraryOnlineVisibility, { action, workKeys });
+      setRecentlyRemoved(action === 'remove' ? changed : []);
+      setConfirming(false);
+      setSelection(null);
+    } catch (error) {
+      setBatchError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setUpdating(false);
+    }
+  };
+
   const popular: Genre[] = ['剧情', '古装', '悬疑', '喜剧', '爱情', '科幻', '动画'];
   const filtered = Boolean(search.trim() || (!online && genre));
   const showHero = home && !filtered && page === 0;
@@ -1131,8 +1179,35 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
         <div className="catalog-heading">
           {showHero ? <h2>全部作品</h2> : onlineSearch ? <h2>影库结果</h2> : null}
           <span>{loading ? '正在加载…' : `${total.toLocaleString('zh-CN')} ${video ? '部作品' : '项'}`}</span>
+          {allowBatchRemove && (visibleKeys.length || selecting) ? <div className="catalog-batch" role="group" aria-label="批量移除在线作品">
+            {selecting ? <>
+              <span role="status">已选 {selectedKeys.length} 部</span>
+              <button type="button" className="btn btn--ghost btn--sm" disabled={batchDisabled || confirming || !visibleKeys.length}
+                onClick={() => setSelection(new Set(allSelected ? [] : visibleKeys))}>{allSelected ? '取消全选' : '全选本页'}</button>
+              <button type="button" className="btn btn--ghost btn--sm" disabled={batchDisabled || confirming || !selectedKeys.length}
+                onClick={() => { setBatchError(null); setConfirming(true); }}>移除所选</button>
+              <button type="button" className="btn btn--ghost btn--sm" disabled={updating}
+                onClick={() => { setConfirming(false); setSelection(null); setBatchError(null); }}>取消</button>
+            </> : <button type="button" className="btn btn--ghost btn--sm" disabled={batchDisabled}
+              onClick={() => setSelection(new Set())}>批量移除</button>}
+          </div> : null}
           {filtered ? <button className="btn btn--ghost btn--sm" onClick={onClear}>清除筛选</button> : null}
         </div>
+        {selecting && confirming ? <div className="catalog-batch-notice" role="group" aria-label="确认移除">
+          <p>将从在线影库移除 {selectedKeys.length} 部作品，之后刷新也会保持移除。</p>
+          <div className="row">
+            <button type="button" className="btn btn--ghost btn--sm" disabled={updating} autoFocus
+              onClick={() => { setConfirming(false); setBatchError(null); }}>返回选择</button>
+            <button type="button" className="btn btn--danger btn--sm" disabled={batchDisabled || !selectedKeys.length}
+              onClick={() => void changeVisibility('remove', selectedKeys)}>{updating ? '正在移除…' : '确认移除'}</button>
+          </div>
+        </div> : null}
+        {recentlyRemoved.length > 0 && !selecting ? <div className="catalog-batch-notice">
+          <span role="status">已移除 {recentlyRemoved.length} 部在线作品</span>
+          <button type="button" className="btn btn--ghost btn--sm" disabled={updating}
+            onClick={() => void changeVisibility('restore', recentlyRemoved)}>撤销移除</button>
+        </div> : null}
+        {batchError ? <div className="play-error" role="alert">{batchError}</div> : null}
         {video && !online && (total > 0 || filtered) ? <div className="catalog-filters" role="group" aria-label="题材筛选">
           <div className="catalog-filters__quick">
             <button className="filter-chip" aria-pressed={genre === ''} onClick={() => onGenre('')}>全部题材</button>
@@ -1166,11 +1241,21 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
               const pending = (entry.kind === "item" && busy === entry.item.id) || Boolean(seriesKey && detailPending === seriesKey);
               const meta = isSeries ? [entry.series.year, `${entry.series.seasonCount} 季 · ${entry.series.episodeCount} 集`, ...entry.series.genres.slice(0, 1)]
                 : [entry.item.year, entry.item.resolution, ...(entry.item.genres?.slice(0, 1) ?? [])];
+              const workKey = entry.workKey;
+              const selected = selecting && workKey !== undefined && selection.has(workKey);
               return <div className="catalog-card" key={isSeries ? entry.series.key : entry.item.id}
                 style={{ '--card-order': Math.min(9, index) } as CSSProperties}>
-                <button className="card" title={name} disabled={pending} data-motion="tilt"
-                data-return-key={entry.kind === "series" ? "series:" + entry.series.key : "item:" + entry.item.id}
-                onClick={() => isSeries ? onOpenSeries(entry.series.key) : onOpenItem(entry.item)}>
+                <button className="card" title={name} type="button"
+                  disabled={selecting ? batchDisabled || confirming || !workKey : pending}
+                  role={selecting ? 'checkbox' : undefined} aria-checked={selecting ? selected : undefined}
+                  aria-label={selecting ? '选择《' + name + '》' : undefined} data-selected={selected || undefined}
+                  data-motion={selecting ? undefined : 'tilt'}
+                  data-return-key={entry.kind === "series" ? "series:" + entry.series.key : "item:" + entry.item.id}
+                  onClick={() => {
+                    if (selecting) { if (workKey) toggleWork(workKey); }
+                    else if (isSeries) onOpenSeries(entry.series.key);
+                    else onOpenItem(entry.item);
+                  }}>
                 <div className="catalog-card__image">
                   <Poster item={item} />
                   <span className="card__shine" aria-hidden="true" />
@@ -1179,18 +1264,19 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
                     {video ? <MediaSourceBadges origins={mediaOrigins(item, sourceKinds)} /> : null}
                   </div>
                   {item.rating !== null ? <span className="catalog-card__rating" title="TMDB 评分">★ {item.rating.toFixed(1)}</span> : null}
-                  <span className="catalog-card__action" aria-hidden="true"><Icon name="play" /></span>
+                  {selecting ? <span className="catalog-card__check" aria-hidden="true">{selected ? <Icon name="check" /> : null}</span>
+                    : <span className="catalog-card__action" aria-hidden="true"><Icon name="play" /></span>}
                 </div>
                 <div className="card__body">
                   <div className="card__title">{name}</div>
                   <div className="card__meta">{pending ? '正在打开…' : meta.filter(Boolean).join(' · ')}</div>
                 </div>
                 </button>
-                {entry.kind === 'item' && entry.item.section === 'movie' && (entry.item.overview || entry.item.rating !== null) ?
+                {!selecting && entry.kind === 'item' && entry.item.section === 'movie' && (entry.item.overview || entry.item.rating !== null) ?
                   <button className="catalog-card__edit catalog-card__details" data-return-key={"details:" + entry.item.id} title="影片详情" aria-label={'查看《' + name + '》的详情'}
                     onClick={() => onOpenMovie(entry.item)}><Icon name="info" /></button> : null}
-                {video ? favoriteButton(entry.workKey, name, true) : null}
-                {video && entry.workKey ? <button className="catalog-card__edit" title="修改题材" aria-label={`修改《${name}》的题材`}
+                {!selecting && video ? favoriteButton(entry.workKey, name, true) : null}
+                {!selecting && video && entry.workKey ? <button className="catalog-card__edit" title="修改题材" aria-label={`修改《${name}》的题材`}
                   onClick={() => onEdit({ workKey: entry.workKey!, title: name, genres: item.genres ?? [] })}><Icon name="edit" /></button> : null}
               </div>;
             })}
@@ -1311,10 +1397,12 @@ function SeriesDetail({
   busy: string | null;
 }) {
   const seasons = useMemo(() => groupSeasons(data.items), [data.items]);
-  const { resume } = data;
-  const resumeSeason = resume ? resume.item.season ?? 1 : undefined;
-  const [selectedSeason, setSelectedSeason] = useState(resumeSeason ?? seasons.find(([season]) => season > 0)?.[0] ?? seasons[0]?.[0] ?? 1);
+  const requestedSeason = data.initialSeason ?? (data.resume ? data.resume.item.season ?? 1 : undefined);
+  const defaultSeason = seasons.find(([season]) => season === requestedSeason)?.[0]
+    ?? seasons.find(([season]) => season > 0)?.[0] ?? seasons[0]?.[0] ?? 1;
+  const [selectedSeason, setSelectedSeason] = useState(defaultSeason);
   const episodes = seasons.find(([season]) => season === selectedSeason)?.[1] ?? [];
+  const resume = data.resume && (data.resume.item.season ?? 1) === selectedSeason ? data.resume : undefined;
   const nextItem = resume?.item ?? episodes[0];
   const backdrop = data.items.find((item) => item.backdrop)?.backdrop;
   const title = useRef<HTMLHeadingElement>(null);
@@ -1345,7 +1433,7 @@ function SeriesDetail({
             {nextItem ? <button className="btn btn--primary" disabled={busy === nextItem.id} onClick={() => onPlay(nextItem)}>
               <Icon name="play" /> {busy === nextItem.id ? "正在打开…" : resume
                 ? `续播 ${episodeDisplayLabel(nextItem)}`
-                : `播放${episodeName(nextItem)}`}
+                : seasons.length > 1 ? `播放 ${episodeDisplayLabel(nextItem)}` : `播放${episodeName(nextItem)}`}
             </button> : null}
             {favoriteAction}
             <button className="btn btn--ghost" onClick={onEdit}><Icon name="edit" /> 修改题材</button>

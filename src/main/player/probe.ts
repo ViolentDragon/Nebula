@@ -11,6 +11,7 @@ export async function inspectVideoStream(mpv: string, media: ResolvedMedia, sign
       '--no-config', '--load-scripts=no', '--ytdl=no', '--no-resume-playback',
       '--terminal=yes', '--msg-level=all=warn,cplayer=info', '--no-audio', '--no-sub',
       '--vo=null', '--frames=1', '--network-timeout=5',
+      '--cache=no', '--cache-pause=no', '--demuxer-readahead-secs=0',
       ...Object.entries(media.headers).map(([key, value]) => '--http-header-fields-append=' + key + ': ' + value),
       ...(media.hlsBitrate ? ['--hls-bitrate=' + media.hlsBitrate] : []),
       '--', media.url,

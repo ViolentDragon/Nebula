@@ -2,8 +2,8 @@ import { isIP } from 'node:net';
 import { splitM3uInfo } from '../../shared/live-streams';
 import type { MediaItem, OnlineSourceConfig, OnlineVideoSection } from '../../shared/types';
 import { VOD_SEARCH_SOURCES, type VodPlaybackSource, type VodReference, type VodSearchHit, type VodSearchResult } from '../../shared/vod-search';
-import { parseMediaFile } from '../scan/namer';
-import { isNativeFullHd, listHlsVariants, mp4MetadataOffset, readMp4Dimensions, type HlsVariant, type VideoDimensions } from './stream-quality';
+import { parseMediaFile, seasonFromTitle } from '../scan/namer';
+import { isNativeFullHd, listHlsVariants, mp4MetadataOffset, readMp4Dimensions, resolutionLabel, type HlsVariant, type VideoDimensions } from './stream-quality';
 import { ProviderError, type ProviderTestResult, type RemoteEntry, type ResolvedMedia, type StorageProvider } from './types';
 
 const PLAYLIST_LIMIT = 4 * 1024 * 1024;
@@ -279,11 +279,13 @@ function catalogEntries(records: VodRecord[], reference: VodReference): RemoteEn
   const section = vodSection(record, reference.source, line.length);
   const poster = typeof record.vod_pic === 'string' ? onlineUrl(record.vod_pic)?.href : undefined;
   const metadata = { poster, overview: vodText(record.vod_content, 1200) || undefined };
+  const normalizedTitle = title.normalize('NFKC');
+  const titleSeason = seasonFromTitle(normalizedTitle).season ?? 1;
   const episodeLabel = (label: string): string | null => {
     const seasonEpisode = label.match(/^S(\d{1,3})E(\d{1,4})(?!\d)/i);
     const episode = seasonEpisode?.[2] ?? label.match(/^(?:第\s*|EP\s*)?(\d{1,4})(?=\s*(?:[集话話期]|$))/i)?.[1];
     if (!episode) return null;
-    return title + ' S' + String(Number(seasonEpisode?.[1] ?? '1')).padStart(2, '0') +
+    return normalizedTitle + ' S' + String(seasonEpisode ? Number(seasonEpisode[1]) : titleSeason).padStart(2, '0') +
       'E' + String(Number(episode)).padStart(2, '0');
   };
   const entries = new Map<string, URL[]>();
@@ -333,19 +335,38 @@ export async function findNativeVodUpgrade(
   signal: AbortSignal,
 ): Promise<VerifiedVodUpgrade | null> {
   const candidates = routes.filter((route) => route.confirmedEdition);
-  let best: VerifiedVodUpgrade | null = null;
-  for (let index = 0; index < candidates.length && !signal.aborted; index += 2) {
-    const batch = await Promise.all(candidates.slice(index, index + 2).map(async (route) => {
-      const stream = await provider.resolveHdRoute(route.paths, original, signal);
-      return stream ? { ...stream, route } : null;
-    }));
-    for (const stream of batch) {
-      if (stream && (!best ||
-          stream.dimensions.width * stream.dimensions.height > best.dimensions.width * best.dimensions.height)) best = stream;
+  if (signal.aborted || !candidates.length) return null;
+
+  const stop = new AbortController();
+  const probeSignal = AbortSignal.any([signal, stop.signal]);
+  let cursor = 0;
+  let best: { upgrade: VerifiedVodUpgrade; pixels: number; index: number } | undefined;
+  const worker = async () => {
+    while (!probeSignal.aborted && cursor < candidates.length) {
+      const index = cursor++;
+      const route = candidates[index]!;
+      const stream = await provider.resolveHdRoute(route.paths, original, probeSignal).catch(() => null);
+      if (!stream || probeSignal.aborted) continue;
+      const upgrade = { ...stream, route };
+      const pixels = stream.dimensions.width * stream.dimensions.height;
+      if (!best || pixels > best.pixels || (pixels === best.pixels && index < best.index)) {
+        best = { upgrade, pixels, index };
+      }
+      if (resolutionLabel(stream.dimensions) === '4K') {
+        best = { upgrade, pixels, index };
+        stop.abort();
+      }
     }
-    if (best && Math.max(best.dimensions.width, best.dimensions.height) >= 3840) break;
+  };
+
+  const cancelled = new Promise<void>((resolve) =>
+    probeSignal.addEventListener('abort', () => resolve(), { once: true }));
+  try {
+    await Promise.race([cancelled, Promise.all(Array.from({ length: Math.min(3, candidates.length) }, worker))]);
+    return best?.upgrade ?? null;
+  } finally {
+    stop.abort();
   }
-  return best;
 }
 
 export function vodSourceName(reference: VodReference | undefined): string | null {

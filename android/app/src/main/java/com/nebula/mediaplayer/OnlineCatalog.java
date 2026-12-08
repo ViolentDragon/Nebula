@@ -55,9 +55,11 @@ final class OnlineCatalog {
     }
 
     static final class Episode {
-        final int season, episode;
+        final int season, episode, idSeason;
         final Set<String> urls = new LinkedHashSet<>();
-        Episode(int season, int episode) { this.season = season; this.episode = episode; }
+        Episode(int season, int episode, int idSeason) {
+            this.season = season; this.episode = episode; this.idSeason = idSeason;
+        }
     }
 
     static final class Route {
@@ -179,6 +181,8 @@ final class OnlineCatalog {
 
     static Map<String, Episode> episodes(Hit hit) {
         Map<String, Episode> episodes = new LinkedHashMap<>();
+        int namedSeason = MediaNames.onlineSeason(hit.title);
+        int titleSeason = namedSeason < 0 ? 1 : namedSeason;
         String[] lines = hit.record.optString("vod_play_url").split("\\$\\$\\$");
         List<String[]> split = new ArrayList<>();
         for (String line : lines) split.add(line.split("#"));
@@ -194,18 +198,23 @@ final class OnlineCatalog {
                 String label = at < 0 ? "" : part.substring(0, at).trim();
                 String url = part.substring(at + 1).trim();
                 if (!mediaUrl(url) || label.matches("(?i).*(预告|預告|花絮|trailer).*")) continue;
-                int season = -1, episode = -1;
+                int season = -1, episode = -1, idSeason = -1;
                 if (!hit.section.equals("movie") && (numbered || line.length > 1)) {
                     Matcher marker = EPISODE.matcher(label);
                     if (marker.find()) {
-                        season = marker.group(1) == null ? 1 : Integer.parseInt(marker.group(1));
+                        idSeason = marker.group(1) == null ? 1 : Integer.parseInt(marker.group(1));
+                        season = marker.group(1) == null ? titleSeason : idSeason;
                         episode = Integer.parseInt(marker.group(2) == null ? marker.group(3) : marker.group(2));
-                    } else if (!numbered) { season = 1; episode = index + 1; }
+                    } else if (!numbered) {
+                        idSeason = 1;
+                        season = titleSeason;
+                        episode = index + 1;
+                    }
                     if (episode < 0) continue;
                 }
                 String key = season + ":" + episode;
                 Episode entry = episodes.get(key);
-                if (entry == null) { entry = new Episode(season, episode); episodes.put(key, entry); }
+                if (entry == null) { entry = new Episode(season, episode, idSeason); episodes.put(key, entry); }
                 entry.urls.add(url);
             }
         }

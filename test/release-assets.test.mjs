@@ -85,6 +85,26 @@ test('完整更新同步两个独立端，并保留前两个版本目录', (t) =
   assert.equal(files.filter((entry) => entry.name === apk).length, 1);
 });
 
+test('两段标签使用同名归档目录并收集三段版本的 Windows 程序包', (t) => {
+  const { root, file } = fixture(t);
+  const archive = 'v1.10';
+  file('v1.9/Nebula-1.9.0-x64.exe');
+  const desktopExe = file(archive + '/win-unpacked/Nebula.exe');
+  file(archive + '/win-unpacked/resources/app.asar');
+  const installer = file(archive + '/Nebula-1.10.0-x64.exe');
+  file(archive + '/Nebula-1.10.0-portable.exe');
+  const apk = file(archive + '/android/Nebula-Android.apk');
+
+  assert.deepEqual(localReleaseTags(root).sort(), ['v1.10', 'v1.9']);
+  assert.throws(() => maintainLocalRelease(root, '1.9', 'Nebula'), /已有更新的版本目录/);
+  maintainLocalRelease(root, '1.10', 'Nebula', { includeAndroid: true });
+  assert.equal(readFileSync(join(root, 'desktop/Nebula.exe'), 'utf8'), readFileSync(desktopExe, 'utf8'));
+  const options = { requireWindows: true, requireAndroid: true };
+  const assets = collectReleaseAssets(root, archive, 'Nebula', options);
+  assert.ok(assets.some((entry) => entry.path === installer));
+  assert.equal(assets.filter((entry) => entry.path === apk).length, 1);
+});
+
 test('上传失败保留草稿，重试复用已校验附件，完整后公开', async (t) => {
   const { root, file } = fixture(t);
   file('android/Nebula.apk');

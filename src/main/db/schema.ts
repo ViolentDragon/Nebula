@@ -1,6 +1,6 @@
 /** SQLite DDL — 迁移通过 PRAGMA user_version 递增执行 */
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 export const DDL_V1 = `
 CREATE TABLE IF NOT EXISTS sources (
@@ -89,7 +89,7 @@ export const WORK_KEY = `CASE
 
 export const DDL_V4 = `ALTER TABLE items ADD COLUMN search_alias TEXT;`;
 
-function libraryItemsView(extraColumns = ''): string {
+function libraryItemsView(extraColumns = '', where = ''): string {
   return `
 CREATE VIEW library_items AS
   SELECT items.*, ${WORK_KEY} AS work_key, ${extraColumns}
@@ -99,7 +99,7 @@ CREATE VIEW library_items AS
          COALESCE(rating, tmdb_rating) AS display_rating,
          CASE WHEN series_key IS NULL THEN COALESCE(year, tmdb_year)
            ELSE COALESCE(tmdb_year, year) END AS display_year
-  FROM items LEFT JOIN tmdb_metadata ON tmdb_work_key = (${WORK_KEY});
+  FROM items LEFT JOIN tmdb_metadata ON tmdb_work_key = (${WORK_KEY}) ${where};
 `;
 }
 
@@ -134,6 +134,8 @@ CREATE TABLE favorites (
 );
 `;
 
+const VERIFIED_ONLINE_RESOLUTION = '(SELECT verified_resolution FROM vod_quality WHERE item_id = items.id) AS verified_online_resolution,';
+
 export const DDL_V7 = `
 CREATE TABLE vod_quality (
   item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
@@ -143,7 +145,7 @@ CREATE TABLE vod_quality (
 );
 
 DROP VIEW library_items;
-${libraryItemsView('(SELECT verified_resolution FROM vod_quality WHERE item_id = items.id) AS verified_online_resolution,')}
+${libraryItemsView(VERIFIED_ONLINE_RESOLUTION)}
 `;
 
 export const DDL_V8 = `
@@ -164,4 +166,16 @@ export const DDL_V9 = `
 ALTER TABLE video_repairs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE video_repairs ADD COLUMN expand_series INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS video_repairs_pending_idx ON video_repairs(priority DESC, updated_at) WHERE status = 'queued';
+`;
+
+export const DDL_V10 = `
+CREATE TABLE removed_online_works (
+  work_key TEXT PRIMARY KEY
+);
+
+DROP VIEW library_items;
+${libraryItemsView(VERIFIED_ONLINE_RESOLUTION, `WHERE NOT (
+  items.source_id IN (SELECT id FROM sources WHERE kind = 'online')
+  AND (${WORK_KEY}) IN (SELECT work_key FROM removed_online_works)
+)`)}
 `;

@@ -13,6 +13,7 @@ export class VodLibraryScraper {
   private readonly sources = new Set<string>();
   private readonly priority = new Map<string, string>();
   private active: AbortController | undefined;
+  private probing: { itemId: string; urgent: boolean; controller: AbortController } | undefined;
 
   constructor(
     private readonly repo: Store,
@@ -24,7 +25,12 @@ export class VodLibraryScraper {
 
   enqueue(sourceId: string, itemId?: string): void {
     this.sources.add(sourceId);
-    if (itemId) this.priority.set(sourceId, itemId);
+    if (itemId) {
+      this.priority.set(sourceId, itemId);
+      if (this.probing && !this.probing.urgent && this.probing.itemId !== itemId) {
+        this.probing.controller.abort();
+      }
+    }
     this.start();
   }
 
@@ -59,13 +65,16 @@ export class VodLibraryScraper {
       if (!source?.enabled || source.config.kind !== 'online') continue;
       const provider = this.provider(source);
       if (!provider) continue;
-      const items = this.repo.listVodQualityItems(sourceId, retryBefore);
-      const item = items.find(({ id }) => id === selectedItem) ?? items[0];
+      const items = this.repo.listVodQualityItems(sourceId, retryBefore, selectedItem);
+      const item = items[0];
       if (!item) continue;
 
+      const controller = new AbortController();
+      this.probing = { itemId: item.id, urgent: item.id === selectedItem, controller };
+      const itemSignal = AbortSignal.any([signal, controller.signal]);
       try {
-        const upgrade = await this.scrapeItem(source.config.vod, provider, item, catalogues, signal);
-        signal.throwIfAborted();
+        const upgrade = await this.scrapeItem(source.config.vod, provider, item, catalogues, itemSignal);
+        itemSignal.throwIfAborted();
         const current = this.repo.getItem(item.id);
         if (current && !current.missing && this.repo.getSource(sourceId)?.enabled) {
           this.repo.saveVodQuality(item.id, upgrade);
@@ -73,11 +82,17 @@ export class VodLibraryScraper {
         }
       } catch (error) {
         if (signal.aborted) break;
+        if (controller.signal.aborted) {
+          this.sources.add(sourceId);
+          continue;
+        }
         this.reportError(error);
         this.repo.saveVodQuality(item.id, null);
+      } finally {
+        this.probing = undefined;
       }
       if (items.length > 1) this.sources.add(sourceId);
-      await delay(300, undefined, { signal });
+      if (!this.priority.size) await delay(300, undefined, { signal });
     }
   }
 

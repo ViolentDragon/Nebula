@@ -153,6 +153,53 @@ test('在线剧集目录按集入库，保留原集号并跳过附加短片', as
   }
 });
 
+
+test('已有点播分集重扫后归到标题指定的季，保留续播和所选线路', async () => {
+  const repo = createRepository(':memory:');
+  try {
+    const addSeason = async (id: string, name: string, delivery: string) => {
+      const vod = { source: '360', id };
+      const config: OnlineSourceConfig = { kind: 'online', url: vodCatalogUrl(vod), vod };
+      const source: StorageSource = {
+        id, kind: 'online', name, config, enabled: true, createdAt: Date.now(),
+        lastScanAt: null, lastScanCount: 0, lastError: null,
+      };
+      repo.insertSource(source);
+      let label = delivery;
+      const provider = new OnlineVideoProvider(config, name, async () => Response.json({ list: [{
+        vod_id: Number(id), vod_name: name, type_name: '国产剧',
+        vod_play_url: label + '$https://media.example.com/' + id + '.mp4',
+      }] }));
+      const scan = async () => {
+        const result = await scanSource({ source, provider, repo, ignorePatterns: [], indexOnly: true });
+        assert.equal(result.error, null);
+        return repo.browse({ sourceId: id, group: 'item' }).items[0]!;
+      };
+      return { scan, relabel(next: string) { label = next; } };
+    };
+
+    await (await addSeason('41', '庆余年第一季', '第1集')).scan();
+    const source = await addSeason('42', '庆余年第二季', 'S01E01');
+    const stale = await source.scan();
+    assert.equal(stale.season, 1);
+    repo.savePlayback({ itemId: stale.id, seriesKey: stale.seriesKey, position: 75, duration: 600, finished: false, updatedAt: Date.now() });
+
+    source.relabel('第1集');
+    const second = await source.scan();
+    assert.equal(second.id, stale.id);
+    assert.equal(second.season, 2);
+    assert.equal(repo.getPlayback(second.id)?.position, 75);
+
+    const alternate = await (await addSeason('43', '庆余年 第２季', '第1集')).scan();
+    repo.updateItemMeta(alternate.id, { resolution: '4K', width: 3840, height: 2160 });
+    const show = repo.getSeries(second.seriesKey!, true, '42');
+    assert.deepEqual(show?.summary.seasons, [1, 2]);
+    assert.deepEqual(show?.items.map(({ season, episode, sourceId }) => [season, episode, sourceId]), [[1, 1, '41'], [2, 1, '42']]);
+  } finally {
+    repo.close();
+  }
+});
+
 test('在线目录接受低清分集，换源仍优先使用原生高分变体', async () => {
   const vod = { source: '360', id: '42' };
   const source: StorageSource = {
@@ -322,4 +369,30 @@ test('后台高清查找跳过版本未确认和实际低清的线路，选取�
   const count = probes.length;
   assert.equal(await findNativeVodUpgrade(routes, provider, original, cancel.signal), null);
   assert.equal(probes.length, count);
+});
+
+test('有原生 4K 时立即返回并取消还在等待的片源', async () => {
+  const routes = ['slow-one', 'fast-4k', 'slow-two', 'not-started'].map((id) => ({
+    id, name: id, paths: [id], confirmedEdition: true,
+  }));
+  const started: string[] = [];
+  let cancelled = 0;
+  const deadline = AbortSignal.timeout(1500);
+  const result = await findNativeVodUpgrade(routes, {
+    async resolveHdRoute(paths, _original, signal) {
+      const id = paths[0]!;
+      started.push(id);
+      if (id === 'fast-4k') {
+        return { media: { url: id, headers: {} }, dimensions: { width: 3840, height: 2160 } };
+      }
+      return new Promise((resolve) => signal.addEventListener('abort', () => {
+        cancelled += 1;
+        resolve(null);
+      }, { once: true }));
+    },
+  }, { width: 1280, height: 720 }, deadline);
+  assert.equal(result?.route.id, 'fast-4k');
+  assert.deepEqual(started, ['slow-one', 'fast-4k', 'slow-two']);
+  assert.equal(cancelled, 2);
+  assert.equal(deadline.aborted, false);
 });

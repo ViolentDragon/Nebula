@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { packageVersion } from './release-version.mjs';
 
 const platforms = {
   android: /\.(apk|aab|apks)$/i,
@@ -11,12 +12,15 @@ const platforms = {
 };
 const platformFiles = /\.(apk|aab|apks|dmg|pkg|appimage|deb|rpm|snap|flatpak|tar\.(gz|xz)|ipa|exe|msi|msix|msixbundle|zip)$/i;
 
-export function windowsExecutables(version, product) {
+export function windowsExecutables(releaseVersion, product) {
+  const version = packageVersion(releaseVersion);
   return [`${product}-${version}-x64.exe`, `${product}-${version}-portable.exe`];
 }
 
 export function collectReleaseAssets(releaseDir, tag, product, { requireWindows = false, requireAndroid = false, extrasOnly = false } = {}) {
-  if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)) throw new Error('请输入 v主版本.次版本.补丁版本');
+  if (typeof tag !== 'string' || !tag.startsWith('v') || !packageVersion(tag)) {
+    throw new Error('请输入 v1.0 或 v0.1.13 格式的版本标签');
+  }
   const assets = new Map();
   const output = join(releaseDir, tag);
   const windows = windowsExecutables(tag.slice(1), product);

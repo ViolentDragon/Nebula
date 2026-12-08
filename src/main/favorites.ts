@@ -41,11 +41,11 @@ export function createFavorites(repo: Pick<Repository, 'db' | 'browse' | 'getSer
   const getGroup = db.prepare('SELECT id FROM favorite_groups WHERE id = ?');
   const getFavorite = db.prepare('SELECT work_key FROM favorites WHERE work_key = ?');
   const getEpisodes = db.prepare(
-    'SELECT COALESCE(season, 1) AS season, episode, episode_end FROM items WHERE series_key = ? AND episode IS NOT NULL',
+    'SELECT COALESCE(season, 1) AS season, episode, episode_end FROM library_items WHERE series_key = ? AND episode IS NOT NULL',
   );
   const observe = db.prepare(
     "SELECT favorites.work_key, favorites.title, favorites.seen_episodes, COALESCE(i.season, 1) AS season, " +
-    "i.episode, i.episode_end FROM favorites JOIN items i ON favorites.work_key = 'series:' || i.series_key " +
+    "i.episode, i.episode_end FROM favorites JOIN library_items i ON favorites.work_key = 'series:' || i.series_key " +
     'WHERE i.source_id = ? AND i.missing = 0 AND i.episode IS NOT NULL',
   );
   const writeEpisodes = db.prepare(
@@ -160,7 +160,7 @@ export function createFavorites(repo: Pick<Repository, 'db' | 'browse' | 'getSer
 
   function sourceIds(): Set<string> {
     return new Set(db.prepare(
-      "SELECT DISTINCT i.source_id FROM favorites JOIN items i ON i.series_key = substr(favorites.work_key, 8) " +
+      "SELECT DISTINCT i.source_id FROM favorites JOIN library_items i ON i.series_key = substr(favorites.work_key, 8) " +
       "WHERE favorites.work_key LIKE 'series:%'",
     ).all().map(({ source_id }) => String(source_id)));
   }

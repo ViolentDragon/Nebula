@@ -49,6 +49,7 @@ export const IPC = {
   libraryItem: 'library:item',
   libraryArtwork: 'library:artwork',
   libraryGenresUpdate: 'library:genres-update',
+  libraryOnlineVisibility: 'library:online-visibility',
   favoritesList: 'favorites:list',
   favoritesApply: 'favorites:apply',
   favoritesOpen: 'favorites:open',

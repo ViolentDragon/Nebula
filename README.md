@@ -78,7 +78,11 @@ Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 Med
 
 ### 一键打包和发布
 
-在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本按已有标签和本地版本目录选取下一个版本，从当前源码构建并验证 Android 与 Windows 软件包。验证通过后同步本地目录，再提交、推送并发布 GitHub Release。上传失败可重跑，同一标签继续使用该版本的 APK。
+在 Windows 双击 `update-release.cmd`，或运行 `update-release.cmd --commit-only`，直接提交当前工作区的新增、修改和删除。
+
+运行 `update-release.cmd --publish` 或 `npm run update`，可从当前源码构建并验证 Android 与 Windows 软件包，同步本地目录，再提交、推送并发布 GitHub Release。脚本按已有标签和本地版本目录取号。当前发布提交上的失败任务可重试，有更新改动时会优先构建新版本。续传指定版本可用 `update-release.cmd --resume --tag v1.0`。
+
+新版本从 `v1.0` 开始，依次递增至 `v1.10`，再进入 `v2.0`，后续主版本沿用此规则。发布标签与归档目录使用两段编号，Windows 软件包内部使用三段版本（例如 `1.10.0`）。
 
 - `release/android/` 保存当前签名 APK，`release/desktop/` 保存同次构建的 Windows 桌面运行版。快捷方式指向 `release/desktop/Nebula.exe`。
 - `release/v版本号/` 保存当次的 Windows 安装版、便携版、解包目录和 `android/Nebula-Android.apk`。历史版本目录继续保留。Android 应用版本与版本代码由 `android/app/build.gradle` 管理，Windows 版本由本次发布编号确定。

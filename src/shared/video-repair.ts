@@ -23,6 +23,7 @@ export interface VideoRepairEpisodeStatus {
 
 export interface VideoRepairOverview {
   available: boolean;
+  runningTarget: VideoRepairTarget | null;
   current: VideoRepairStatus | null;
   active: (VideoRepairEpisodeStatus & { progress: VideoRepairProgress }) | null;
   series: { total: number; completed: number; queued: number; waiting: number; failed: number } | null;

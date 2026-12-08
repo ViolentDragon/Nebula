@@ -45,4 +45,4 @@ export interface VodPlaybackSources {
 
 export type VodSelection =
   | { kind: 'item'; item: MediaItem }
-  | { kind: 'series'; summary: SeriesSummary; items: MediaItem[] };
+  | { kind: 'series'; summary: SeriesSummary; items: MediaItem[]; initialSeason?: number };
