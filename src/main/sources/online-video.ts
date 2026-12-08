@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { splitM3uInfo } from '../../shared/live-streams';
+import { ONLINE_VIDEO_EXTENSIONS } from '../../shared/online-sources';
 import type { MediaItem, OnlineSourceConfig, OnlineVideoSection } from '../../shared/types';
 import { VOD_SEARCH_SOURCES, type VodPlaybackSource, type VodReference, type VodSearchHit, type VodSearchResult } from '../../shared/vod-search';
 import { parseMediaFile, seasonFromTitle } from '../scan/namer';
@@ -10,8 +11,6 @@ const PLAYLIST_LIMIT = 4 * 1024 * 1024;
 const MANIFEST_LIMIT = 512 * 1024;
 const MP4_PROBE_LIMIT = 128 * 1024;
 export type OnlineStreamInspector = (media: ResolvedMedia, signal: AbortSignal) => Promise<VideoDimensions | null>;
-export const ONLINE_VIDEO_EXTENSIONS = new Set(['m3u8', 'mp4', 'm4v', 'mov', 'webm', 'mkv', 'ts', 'mpd']);
-
 function onlineUrl(value: string, base?: URL): URL | null {
   const url = URL.parse(value, base?.href);
   if (!url || url.protocol !== 'https:' || url.username || url.password || url.href.length > 4096) return null;

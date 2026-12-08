@@ -3,15 +3,8 @@ import { IPC } from '../shared/ipc-contract';
 import type { VodPlaybackSources, VodQualityProgress } from '../shared/vod-search';
 import type { MediaItem, PlayerState } from '../shared/types';
 import { call, Icon } from './ui';
-import { repairSourceId, VIDEO_REPAIR_TARGETS, type VideoRepairOverview, type VideoRepairStatus, type VideoRepairTarget } from '../shared/video-repair';
-
-const repairPhases = {
-  preparing: '正在检查片源',
-  downloading: '正在读取完整视频',
-  enhancing: '正在进行 AI 修复',
-  encoding: '正在生成修复文件',
-  verifying: '正在核验输出文件',
-};
+import { VodWorkOverview } from './VodWorkOverview';
+import { repairSourceId, VIDEO_REPAIR_PHASE_LABELS, VIDEO_REPAIR_TARGETS, type VideoRepairOverview, type VideoRepairStatus, type VideoRepairTarget } from '../shared/video-repair';
 
 const repairStatuses = {
   queued: '本集已排队',
@@ -39,8 +32,8 @@ function RepairProgress({ target, overview, itemId }: {
     <small>{current ? repairStatuses[current.status] : '本集待处理'}{waitingFor}
       {current?.error ? ' · ' + current.error : ''}</small>
     {available && phase ? <div className="vod-settings__metric">
-      <small>{activeLabel} · {repairPhases[phase]}{percent != null ? ' · ' + percent + '%' : ''}</small>
-      <progress max={100} value={percent ?? undefined} aria-label={title + ' · ' + activeLabel + ' · ' + repairPhases[phase]} />
+      <small>{activeLabel} · {VIDEO_REPAIR_PHASE_LABELS[phase]}{percent != null ? ' · ' + percent + '%' : ''}</small>
+      <progress max={100} value={percent ?? undefined} aria-label={title + ' · ' + activeLabel + ' · ' + VIDEO_REPAIR_PHASE_LABELS[phase]} />
     </div> : null}
     {series && (target === '4k' || series.waiting < series.total) ? <div className="vod-settings__metric">
       <small>整剧已完成 {series.completed}/{series.total} 集
@@ -166,18 +159,37 @@ function VodSourceSelector({ itemId, playing, switching, controlsLocked, canRetr
   </div>;
 }
 
-export function VodSourceSettings({ item, episode, player, onContinue }: {
+type VodSourceSettingsProps = {
   item: MediaItem | null;
   episode: string | null;
   player: PlayerState | null;
   onContinue?: () => void;
-}) {
-  const itemId = item?.id;
+};
+
+export function VodSourceSettings({ item, episode, player, onContinue }: VodSourceSettingsProps) {
+  const [view, setView] = useState<'tasks' | 'current'>('tasks');
+  return <section className="surface settings-section" aria-labelledby="vod-source-heading">
+    <header className="section-heading">
+      <h2 id="vod-source-heading">片源与刮削</h2>
+      {onContinue ? <button type="button" className="btn btn--ghost btn--sm" onClick={onContinue}>
+        <Icon name="play" /> 返回播放
+      </button> : null}
+    </header>
+    <div className="row vod-settings__views" role="group" aria-label="片源与刮削视图">
+      <button type="button" className="filter-chip" aria-pressed={view === 'tasks'} onClick={() => setView('tasks')}>任务总览</button>
+      <button type="button" className="filter-chip" aria-pressed={view === 'current'} onClick={() => setView('current')}>当前影片</button>
+    </div>
+    {view === 'tasks' ? <VodWorkOverview /> : item ? <CurrentVodSource key={item.id} item={item} episode={episode} player={player} />
+      : <p className="muted">播放在线影片后，可在这里切换片源和刮削高清源。</p>}
+  </section>;
+}
+
+function CurrentVodSource({ item, episode, player }: Omit<VodSourceSettingsProps, 'item' | 'onContinue'> & { item: MediaItem }) {
+  const itemId = item.id;
   const [progress, setProgress] = useState<Record<VideoRepairTarget, VideoRepairOverview | null> | null>(null);
   const [progressError, setProgressError] = useState(false);
 
   useEffect(() => {
-    if (!itemId) return;
     let cancelled = false;
     let timer: number | undefined;
     const poll = async () => {
@@ -202,14 +214,7 @@ export function VodSourceSettings({ item, episode, player, onContinue }: {
   const switchState = player?.vodSwitch;
   const canSwitch = player?.vodSourceId && player.status !== 'idle' && player.status !== 'ended';
 
-  return <section className="surface settings-section" aria-labelledby="vod-source-heading">
-    <header className="section-heading">
-      <h2 id="vod-source-heading">片源与刮削</h2>
-      {onContinue ? <button type="button" className="btn btn--ghost btn--sm" onClick={onContinue}>
-        <Icon name="play" /> 返回播放
-      </button> : null}
-    </header>
-    {item ? <div className="vod-settings">
+  return <div className="vod-settings">
       <div className="vod-settings__item">
         <strong>{item.seriesTitle ?? item.title}</strong>
         {episode ? <small>{episode}</small> : null}
@@ -227,6 +232,5 @@ export function VodSourceSettings({ item, episode, player, onContinue }: {
         return overview ? <RepairProgress key={target} target={target} overview={overview} itemId={item.id} /> : null;
       }) : null}
       {progress?.['2k']?.available === false ? <small>需要 Video2X 和 FFmpeg 才能开始修复。</small> : null}
-    </div> : <p className="muted">开始播放一部在线影片后，可在这里切换片源、刮削高清源和查看修复进度。</p>}
-  </section>;
+  </div>;
 }

@@ -32,14 +32,14 @@ import { LivePage } from './LivePage';
 import type { LiveStream } from '../shared/live-streams';
 import { PlayerControls, PLAYER_STATUS, fmtTime, type PlayerCommand } from './PlayerControls';
 import { api, isBrowserPreview } from './api';
-import { OnlineSourceForm } from './OnlineSourceForm';
+import { GitHubPresetList, OnlineSourceForm } from './OnlineSourceForm';
 import { OnlineSearchResults } from './OnlineSearchResults';
 import { MediaSourceBadges, mediaOrigins } from './MediaSourceBadges';
 import { FavoriteButton, FavoritesPage } from './FavoritesPage';
 import { Poster } from './Poster';
 import type { FavoriteAction, FavoriteSelection, FavoriteUpdate, FavoritesState } from '../shared/favorites';
 import type { VodSearchHit, VodSelection } from '../shared/vod-search';
-import type { OnlineImportResult } from '../shared/online-sources';
+import { onlineSourceDisplayName, type OnlineImportResult } from '../shared/online-sources';
 import { TmdbAttribution } from './TmdbSettings';
 import { ScrapeSettings } from './ScrapeSettings';
 import { VodSourceSettings } from './VodSourceSelector';
@@ -819,7 +819,7 @@ export default function App() {
         {nav === 'settings' ? (
           <SettingsPanel settings={settings} onSave={updateSettings}
             section={settingsSection} onSection={setSettingsSection}
-            vodSourceSettings={<VodSourceSettings key={onlineItem?.id} item={onlineItem}
+            vodSourceSettings={<VodSourceSettings item={onlineItem}
               episode={onlineItem?.episode != null ? episodeDisplayLabel(onlineItem) : null}
               player={onlineWatch ? watchPlayer : null}
               onContinue={onlineWatch && backgroundWatch ? continueWatch : undefined} />}
@@ -1528,6 +1528,12 @@ function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onSc
   onScanAll: () => void;
   canScanAll: boolean;
 }) {
+  const storage = sources.filter(({ kind }) => kind !== 'online');
+  const online = sources.filter(({ kind }) => kind === 'online');
+  const renderSource = (source: StorageSource) => <SourceCard key={source.id} source={source} scanning={scanning === source.id}
+    onRemove={() => onRemove(source.id)} onTest={() => onTest(source.id)}
+    onScan={() => onScan(source.id)} onBrowse={() => onBrowse(source)} onScope={() => onScope(source)} />;
+
   return (
     <section className="surface settings-section" aria-labelledby="settings-sources">
       <header className="section-heading source-settings__heading">
@@ -1539,15 +1545,13 @@ function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onSc
           <button className="btn btn--primary" onClick={onAdd}><Icon name="plus" /> 添加存储源</button>
         </div>
       </header>
-      {sources.length === 0 ? (
-        <Empty icon="sources" title="还没有存储源" text="添加网盘、本地目录或在线片源，即可导入媒体。" />
-      ) : (
-        <div className="source-list">
-          {sources.map((source) => <SourceCard key={source.id} source={source} scanning={scanning === source.id}
-            onRemove={() => onRemove(source.id)} onTest={() => onTest(source.id)}
-            onScan={() => onScan(source.id)} onBrowse={() => onBrowse(source)} onScope={() => onScope(source)} />)}
-        </div>
-      )}
+      {sources.length === 0 ? <Empty icon="sources" title="还没有存储源" text="添加网盘、本地目录或在线片源，即可导入媒体。" /> : null}
+      {storage.length ? <div className="source-list">{storage.map(renderSource)}</div> : null}
+      <GitHubPresetList initiallyOpen />
+      {online.length ? <details className="online-source__presets">
+        <summary>管理已添加的在线连接</summary>
+        <div className="source-list">{online.map(renderSource)}</div>
+      </details> : null}
     </section>
   );
 }
@@ -1570,9 +1574,10 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
   const scope = config.scanScope;
   const pendingScope = scope?.mode === 'pending';
   const online = config.kind === 'online';
+  const displayName = online ? onlineSourceDisplayName(config, source.name) : source.name;
   const path = config.kind === 'local' ? config.roots.join(' · ')
     : config.kind === 'webdav' ? `${config.url} · ${config.root || '/'}`
-    : config.kind === 'online' ? URL.parse(config.url)?.hostname ?? '' : '';
+    : online ? config.url : '';
 
   const run = async (action: 'test' | 'remove') => {
     setPending(action);
@@ -1593,8 +1598,8 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
     <div className="source-card__row">
       <span className="source-card__icon"><Icon name={config.kind === 'local' ? 'disk' : online || (config.kind === 'webdav' && !config.driveBrand) ? 'link' : 'cloud'} /></span>
       <div className="source-card__main">
-        <div className="source-card__name"><h2>{source.name}</h2><span className="badge">{sourceKindLabel(source)}</span></div>
-        {path ? <div className="source-card__meta" title={path}>{path}</div> : null}
+        <div className="source-card__name"><h2>{displayName}</h2><span className="badge">{sourceKindLabel(source)}</span></div>
+        {path ? <div className={online ? 'source-card__meta source-card__address' : 'source-card__meta'} title={path}>{path}</div> : null}
         <div className="source-card__meta">
           <span className={`dot ${source.enabled ? 'dot--on' : ''}`} />
           {source.enabled ? '已启用' : '已停用'} · {source.lastScanAt
@@ -1624,7 +1629,7 @@ function SourceCard({ source, scanning, onRemove, onTest, onScan, onBrowse, onSc
       </div>
     </div>
     {confirmRemoval ? <div ref={confirmation} tabIndex={-1} className="source-card__confirm">
-      <div><strong>移除「{source.name}」？</strong><p>此连接及其影库条目会移除，源中的文件会保留。</p></div>
+      <div><strong>移除「{displayName}」{online ? '的这个片源' : ''}？</strong><p>此连接及其影库条目会移除，源中的文件会保留。</p></div>
       <div className="source-card__actions">
         <button className="btn btn--ghost btn--sm" disabled={pending === 'remove'} onClick={() => {
           setConfirmRemoval(false);

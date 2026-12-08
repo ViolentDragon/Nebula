@@ -29,6 +29,32 @@ export interface VideoRepairOverview {
   series: { total: number; completed: number; queued: number; waiting: number; failed: number } | null;
 }
 
+
+export const VIDEO_REPAIR_PHASE_LABELS: Record<VideoRepairProgress['phase'], string> = {
+  preparing: '正在检查片源',
+  downloading: '正在读取完整视频',
+  enhancing: '正在进行 AI 修复',
+  encoding: '正在生成修复文件',
+  verifying: '正在核验输出文件',
+};
+
+export interface VodWorkTask {
+  kind: 'scrape' | VideoRepairTarget;
+  total: number;
+  running: number;
+  queued: number;
+  completed: number;
+  failed: number;
+  updatedAt: number;
+  activeRepair?: { season: number | null; episode: number | null; progress: VideoRepairProgress };
+}
+
+export interface VodWorkActivity {
+  workKey: string;
+  title: string;
+  tasks: VodWorkTask[];
+}
+
 export function repairSourceId(target: VideoRepairTarget): string {
   return 'repair:' + target;
 }

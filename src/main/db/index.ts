@@ -1,7 +1,7 @@
 import { openDatabase, type SqliteHandle, type SqlValue } from './sqlite';
 import { USER_PROFILE_KEY } from '../user-profile';
 import type { RepairedVideo } from '../player/video-repair';
-import type { VideoRepairEpisodeStatus, VideoRepairStatus, VideoRepairTarget } from '../../shared/video-repair';
+import type { VideoRepairEpisodeStatus, VideoRepairStatus, VideoRepairTarget, VodWorkActivity } from '../../shared/video-repair';
 import type { VerifiedVodUpgrade } from '../sources/online-video';
 import { resolutionLabel } from '../sources/stream-quality';
 import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, DDL_V7, DDL_V8, DDL_V9, DDL_V10, SCHEMA_VERSION, WORK_KEY } from './schema';
@@ -267,6 +267,7 @@ export interface Repository {
     options?: { retry?: boolean; priority?: number; expandSeries?: boolean }): void;
   getNextVideoRepair(preferredItemId?: string): StoredRepair | null;
   listVideoRepairEpisodes(item: MediaItem, target?: VideoRepairTarget): VideoRepairEpisodeStatus[];
+  listVodWorkActivity(activeScrapes: readonly string[], queuedSources: readonly string[]): VodWorkActivity[];
   finishVideoRepair(job: StoredRepair): void;
   listVideoRepairs(itemId: string): StoredRepair[];
   saveVideoRepair(job: StoredRepair): void;
@@ -529,6 +530,73 @@ export function createRepository(file: string): Repository {
           video_repairs.priority DESC, video_repairs.updated_at, COALESCE(items.season, 1) DESC, items.episode DESC LIMIT 1
       `).get(preferredItemId ?? '', preferredItemId ?? '');
       return row ? rowToRepair(row) : null;
+    },
+
+
+    listVodWorkActivity(activeScrapes, queuedSources) {
+      const rows = db.prepare(`
+        WITH online AS MATERIALIZED (
+          SELECT id, source_id, work_key, COALESCE(series_title, title) AS title, season, episode, episode_end
+          FROM library_items
+          WHERE missing = 0 AND ${ONLINE_SOURCE_SCOPE} AND ${ONLINE_CATALOG_SCOPE.all}
+        ), active_scrapes AS (SELECT value AS id FROM json_each(?)),
+        queued_sources AS (SELECT value AS id FROM json_each(?)),
+        activity AS (
+          SELECT online.work_key, online.season, online.episode, online.episode_end, 'scrape' AS kind,
+                 CASE WHEN active_scrapes.id IS NOT NULL THEN 4
+                      WHEN vod_quality.item_id IS NOT NULL THEN 2
+                      ELSE 3 END AS state,
+                 vod_quality.item_id IS NOT NULL AS done, COALESCE(vod_quality.checked_at, 0) AS updated_at
+          FROM online
+          LEFT JOIN vod_quality ON vod_quality.item_id = online.id
+          LEFT JOIN active_scrapes ON active_scrapes.id = online.id
+          LEFT JOIN queued_sources ON queued_sources.id = online.source_id
+          WHERE active_scrapes.id IS NOT NULL OR vod_quality.item_id IS NOT NULL OR queued_sources.id IS NOT NULL
+          UNION ALL
+          SELECT online.work_key, online.season, online.episode, online.episode_end, target,
+                 CASE status WHEN 'running' THEN 4 WHEN 'queued' THEN 3 WHEN 'failed' THEN 1 ELSE 2 END,
+                 status IN ('ready', 'native') AS done, video_repairs.updated_at
+          FROM online JOIN video_repairs ON video_repairs.item_id = online.id
+          WHERE target IN ('2k', '4k') AND status IN ('running', 'queued', 'ready', 'native', 'failed')
+        ), episode_tasks AS (
+          SELECT work_key, kind, MAX(state) AS state, MAX(done) AS done, MAX(updated_at) AS updated_at
+          FROM activity GROUP BY work_key, kind, ${EPISODE_KEY}
+        ), tracked_works AS (
+          SELECT DISTINCT work_key FROM episode_tasks
+        ), indexed_episodes AS (
+          SELECT online.work_key, MAX(title) AS title
+          FROM online JOIN tracked_works USING (work_key)
+          GROUP BY online.work_key, ${EPISODE_KEY}
+        ), totals AS (
+          SELECT work_key, MAX(title) AS title, COUNT(*) AS total
+          FROM indexed_episodes GROUP BY work_key
+        )
+        SELECT work_key, title, kind, total,
+               SUM(state = 4) AS running, SUM(state = 3) AS queued,
+               SUM(done) AS completed, SUM(state = 1) AS failed, MAX(updated_at) AS updated_at
+        FROM episode_tasks JOIN totals USING (work_key)
+        GROUP BY work_key, kind
+        ORDER BY work_key, kind = 'scrape' DESC, kind
+      `).all(JSON.stringify(activeScrapes), JSON.stringify(queuedSources));
+      const works = new Map<string, VodWorkActivity>();
+      for (const row of rows) {
+        const workKey = mustStr(row['work_key']);
+        let work = works.get(workKey);
+        if (!work) {
+          work = { workKey, title: mustStr(row['title']), tasks: [] };
+          works.set(workKey, work);
+        }
+        work.tasks.push({
+          kind: row['kind'] as VodWorkActivity['tasks'][number]['kind'],
+          total: mustNum(row['total']),
+          running: mustNum(row['running']),
+          queued: mustNum(row['queued']),
+          completed: mustNum(row['completed']),
+          failed: mustNum(row['failed']),
+          updatedAt: mustNum(row['updated_at']),
+        });
+      }
+      return [...works.values()];
     },
 
     listVideoRepairEpisodes(item, target = '4k') {

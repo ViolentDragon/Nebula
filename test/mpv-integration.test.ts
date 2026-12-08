@@ -262,7 +262,7 @@ test('真实 mpv：全屏默认等比例填满，退出后恢复窗口画面模�
   }
 });
 
-test('真实 mpv：直播全屏默认适应原始大小，点播和窗口恢复各自的画面模式', async (t) => {
+test('真实 mpv：直播全屏默认等比例适应屏幕，点播和窗口恢复各自的画面模式', async (t) => {
   if (!existsSync(MPV)) return t.skip('缺少 mpv');
   const c = new MpvController({
     mpvPath: MPV, hardwareDecode: false,
@@ -272,33 +272,35 @@ test('真实 mpv：直播全屏默认适应原始大小，点播和窗口恢复�
     title: '640x360', headers: {}, startAt: 0, subtitles: [],
     url: 'av://lavfi:color=c=red:s=640x360:r=10:d=20',
   };
-  const unscaledMode = () => c['send'](['get_property', 'video-unscaled']);
+  const assertFrameMode = async (panscan: number) => {
+    assert.equal(await c['send'](['get_property', 'video-unscaled']), false);
+    assert.equal(await c['send'](['get_property', 'panscan']), panscan);
+  };
   try {
     await c.play({ ...target, itemId: 'live', live: true });
     await waitFor(() => c.getState().status === 'playing' && c.getState().fillVideo ? true : null, 5000, '直播窗口');
-    assert.equal(await unscaledMode(), false);
+    await assertFrameMode(1);
 
     await c.toggleFullscreen();
     await waitFor(() => c.getState().fullscreen && !c.getState().fillVideo ? true : null, 5000, '直播全屏适应大小');
-    assert.equal(await unscaledMode(), 'downscale-big');
+    await assertFrameMode(0);
 
     await c.fillFrame(true);
-    assert.equal(await unscaledMode(), false);
-    assert.equal(await c['send'](['get_property', 'panscan']), 1);
+    await assertFrameMode(1);
     await c.fillFrame(false);
-    assert.equal(await unscaledMode(), 'downscale-big');
+    await assertFrameMode(0);
 
     await c.play({ ...target, itemId: 'vod' });
     await waitFor(() => c.getState().status === 'playing' && c.getState().fillVideo ? true : null, 5000, '全屏切换到点播');
-    assert.equal(await unscaledMode(), false);
+    await assertFrameMode(1);
 
     await c.play({ ...target, itemId: 'live', live: true });
     await waitFor(() => c.getState().status === 'playing' && !c.getState().fillVideo ? true : null, 5000, '全屏切回直播');
-    assert.equal(await unscaledMode(), 'downscale-big');
+    await assertFrameMode(0);
 
     await c.toggleFullscreen();
     await waitFor(() => !c.getState().fullscreen && c.getState().fillVideo ? true : null, 5000, '退出全屏');
-    assert.equal(await unscaledMode(), false);
+    await assertFrameMode(1);
   } finally {
     await c.stop();
   }

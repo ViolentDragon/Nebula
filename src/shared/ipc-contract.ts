@@ -67,6 +67,7 @@ export const IPC = {
   videoRepairQueue: 'video-repair:queue',
   videoRepairTools: 'video-repair:tools',
   videoRepairProgress: 'video-repair:progress',
+  vodWorkActivity: 'video-repair:work-activity',
 
   evScan: 'ev:scan',
   evPlayer: 'ev:player',

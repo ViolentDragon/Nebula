@@ -1,7 +1,13 @@
 import builtInSources from './vod-sources.json';
 import type { MediaItem, OnlineVideoSection, SeriesSummary } from './types';
 
-export const VOD_SEARCH_SOURCES = builtInSources as Array<{ id: string; name: string; url: string; anime?: boolean }>;
+export const VOD_SEARCH_SOURCES: readonly {
+  id: string;
+  name: string;
+  url: string;
+  anime?: boolean;
+  streamHosts?: readonly string[];
+}[] = builtInSources;
 
 export interface VodReference {
   source: string;

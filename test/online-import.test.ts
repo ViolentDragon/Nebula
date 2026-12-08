@@ -4,8 +4,20 @@ import { createRepository } from '../src/main/db';
 import { scanSource } from '../src/main/scan/scanner';
 import { importOnlineSources } from '../src/main/sources/online-import';
 import { OnlineVideoProvider, parseOnlinePlaylist } from '../src/main/sources/online-video';
-import { GITHUB_VOD_PRESETS } from '../src/shared/online-sources';
+import { GITHUB_VOD_PRESETS, onlineSourceDisplayName } from '../src/shared/online-sources';
 import type { OnlineSourceConfig } from '../src/shared/types';
+
+test('在线存储源使用供应商名称，未知直链显示主机名', () => {
+  const name = (url: string, extra: Partial<OnlineSourceConfig> = {}) =>
+    onlineSourceDisplayName({ kind: 'online', url, ...extra }, '旧剧名 S01E30');
+  assert.equal(name('https://jyzyapi.com/provide/vod/from/jinyingm3u8/?ac=detail&ids=1'), '金鹰');
+  assert.equal(name('https://another.example.com/vod/1', { vod: { source: 'jinying', id: '1' } }), '金鹰');
+  assert.equal(name('https://vod1.maowushi.com/example/index.m3u8'), '360 新');
+  assert.equal(name('https://play.modujx10.com/example/index.m3u8'), '魔都动漫');
+  assert.equal(name('https://vod1.maowushi.com.example.com/example/index.m3u8'), 'vod1.maowushi.com.example.com');
+  const preset = GITHUB_VOD_PRESETS[0]!;
+  assert.equal(onlineSourceDisplayName(preset.config, preset.name), preset.name);
+});
 
 test('批量添加全部预设并去重，保留之前添加的在线片源', () => {
   const repo = createRepository(':memory:');

@@ -1,4 +1,28 @@
 import type { OnlineCatalogCategory, OnlineSourceConfig, OnlineVideoSection } from './types';
+import { VOD_SEARCH_SOURCES } from './vod-search';
+
+export const ONLINE_VIDEO_EXTENSIONS = new Set(['m3u8', 'mp4', 'm4v', 'mov', 'webm', 'mkv', 'ts', 'mpd']);
+
+function sourceHostname(url: URL | null): string {
+  return url?.hostname.replace(/^www\./, '').replace(/\.$/, '') ?? '';
+}
+
+export function onlineSourceDisplayName(config: OnlineSourceConfig, savedName: string): string {
+  const declared = VOD_SEARCH_SOURCES.find(({ id }) => id === config.vod?.source);
+  if (declared) return declared.name;
+
+  const address = URL.parse(config.url);
+  const hostname = sourceHostname(address);
+  const known = hostname && VOD_SEARCH_SOURCES.find(({ url, streamHosts }) =>
+    hostname === sourceHostname(URL.parse(url)) || streamHosts?.includes(hostname));
+  if (known) return known.name;
+
+  const extension = address?.pathname.split('.').pop()?.toLowerCase() ?? '';
+  if (config.vod || (!config.vodOnly && ONLINE_VIDEO_EXTENSIONS.has(extension))) {
+    return hostname || '在线片源';
+  }
+  return savedName;
+}
 
 export const ONLINE_CATALOG_LABELS: Record<OnlineCatalogCategory, string> = {
   all: '全部',

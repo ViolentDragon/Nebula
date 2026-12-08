@@ -13,7 +13,7 @@ export class VodLibraryScraper {
   private readonly sources = new Set<string>();
   private readonly priority = new Map<string, string>();
   private active: AbortController | undefined;
-  private probing: { itemId: string; urgent: boolean; controller: AbortController } | undefined;
+  private probing: { sourceId: string; itemId: string; urgent: boolean; controller: AbortController } | undefined;
 
   constructor(
     private readonly repo: Store,
@@ -32,6 +32,13 @@ export class VodLibraryScraper {
       }
     }
     this.start();
+  }
+
+  getWorkActivity(): { queuedSources: string[]; activeItemId?: string } {
+    const current = this.probing?.controller.signal.aborted ? undefined : this.probing;
+    const queuedSources = new Set(this.sources);
+    if (current) queuedSources.add(current.sourceId);
+    return { queuedSources: [...queuedSources], activeItemId: current?.itemId };
   }
 
   cancel(): void {
@@ -70,7 +77,7 @@ export class VodLibraryScraper {
       if (!item) continue;
 
       const controller = new AbortController();
-      this.probing = { itemId: item.id, urgent: item.id === selectedItem, controller };
+      this.probing = { sourceId, itemId: item.id, urgent: item.id === selectedItem, controller };
       const itemSignal = AbortSignal.any([signal, controller.signal]);
       try {
         const upgrade = await this.scrapeItem(source.config.vod, provider, item, catalogues, itemSignal);

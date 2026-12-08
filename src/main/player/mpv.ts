@@ -712,15 +712,9 @@ export class MpvController extends EventEmitter {
     await this.send([forward ? 'frame-step' : 'frame-back-step']);
   }
 
-  private async applyFrameMode(): Promise<void> {
-    const { fullscreen } = this.state;
-    const liveFullscreen = fullscreen && this.lastTarget?.live;
-    const fullscreenPanscan = liveFullscreen ? this.liveFullscreenPanscan : this.fullscreenPanscan;
-    const panscan = fullscreen ? fullscreenPanscan : this.windowedPanscan;
-    await Promise.all([
-      this.setProperty('video-unscaled', liveFullscreen && panscan === 0 ? 'downscale-big' : 'no'),
-      this.setProperty('panscan', panscan),
-    ]);
+  private applyFrameMode(): Promise<unknown> {
+    const fullscreenPanscan = this.lastTarget?.live ? this.liveFullscreenPanscan : this.fullscreenPanscan;
+    return this.setProperty('panscan', this.state.fullscreen ? fullscreenPanscan : this.windowedPanscan);
   }
 
   async fillFrame(fill: boolean): Promise<void> {

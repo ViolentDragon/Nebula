@@ -4,6 +4,13 @@ import { GITHUB_VOD_PRESETS, ONLINE_PRESETS, type OnlineImportResult } from '../
 import type { OnlineSourceConfig, OnlineVideoSection, StorageSource } from '../shared/types';
 import { call, Icon } from './ui';
 
+export function GitHubPresetList({ initiallyOpen = false }: { initiallyOpen?: boolean }) {
+  return <details className="online-source__presets" open={initiallyOpen}>
+    <summary>查看 GitHub 清单</summary>
+    <ul>{GITHUB_VOD_PRESETS.map(({ config, name }) => <li key={config.url}>{name}</li>)}</ul>
+  </details>;
+}
+
 export function OnlineSourceForm({ submitting, setSubmitting, onCreated, onImported }: {
   submitting: boolean;
   setSubmitting: (value: boolean) => void;
@@ -67,10 +74,7 @@ export function OnlineSourceForm({ submitting, setSubmitting, onCreated, onImpor
           <span><strong>自定义播放列表</strong><small>支持一次添加多个 GitHub 或 HTTPS M3U / HLS 地址</small></span>
         </label>
       </div>
-      {github ? <details className="online-source__presets">
-        <summary>查看 GitHub 清单</summary>
-        <ul>{GITHUB_VOD_PRESETS.map((entry) => <li key={entry.config.url}>{entry.name}</li>)}</ul>
-      </details> : null}
+      {github ? <GitHubPresetList /> : null}
       {custom ? <div className="online-source__custom">
         <div className="field">
           <label htmlFor="online-playlist-url">播放列表地址</label>

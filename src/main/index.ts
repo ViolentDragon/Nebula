@@ -1,8 +1,8 @@
 import { normalizeLiveUrl } from '../shared/live-streams';
-import { findNativeVodUpgrade, findVodPlaybackRoutes, normalizeOnlineSourceUrl, ONLINE_VIDEO_EXTENSIONS, OnlineVideoProvider, searchVodTitles, vodCatalogUrl, vodSourceName, type VodRouteCandidate, type VerifiedVodUpgrade } from './sources/online-video';
+import { findNativeVodUpgrade, findVodPlaybackRoutes, normalizeOnlineSourceUrl, OnlineVideoProvider, searchVodTitles, vodCatalogUrl, vodSourceName, type VodRouteCandidate, type VerifiedVodUpgrade } from './sources/online-video';
 import type { VodPlaybackSources, VodQualityProgress, VodReference, VodSelection, VodSwitchProgress } from '../shared/vod-search';
 import { importOnlineSources } from './sources/online-import';
-import type { OnlineImportRequest } from '../shared/online-sources';
+import { ONLINE_VIDEO_EXTENSIONS, type OnlineImportRequest } from '../shared/online-sources';
 import type { ResolvedMedia } from './sources/types';
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, Notification, screen, shell } from 'electron';
 import { join, dirname } from 'node:path';
@@ -931,8 +931,12 @@ async function discoverVodQuality(
     }
     const upgrade = await findNativeVodUpgrade(candidates, getVodProvider(session.item, current), original, deadline);
     const state = current.getState();
-    if (!upgrade || signal.aborted || controller !== current || vodPlaybackFor(state) !== session ||
+    if (signal.aborted || controller !== current || vodPlaybackFor(state) !== session ||
         (state.status !== 'playing' && state.status !== 'paused')) return;
+    if (!upgrade) {
+      if (!repo.getVodQuality(session.item.id)?.upgrade) repo.saveVodQuality(session.item.id, null);
+      return;
+    }
     const resolution = resolutionLabel(upgrade.dimensions);
     saveVerifiedVodChoice(session, upgrade);
     repo.saveVodQuality(session.item.id, upgrade);
@@ -1690,6 +1694,20 @@ function registerIpc(): void {
   });
 
   handle(IPC.videoRepairTools, () => ({ available: Boolean(availableRepairTools()) }));
+  handle(IPC.vodWorkActivity, () => {
+    const scrape = vodLibrary?.getWorkActivity();
+    const scraping = new Set<string>();
+    if (scrape?.activeItemId) scraping.add(scrape.activeItemId);
+    if (vodPlayback?.quality?.phase === 'searching') scraping.add(vodPlayback.item.id);
+    const works = repo.listVodWorkActivity([...scraping], scrape?.queuedSources ?? []);
+    const active = repairQueue?.getActiveRepair();
+    if (active) {
+      const item = repo.getItem(active.itemId);
+      const task = works.find(({ workKey }) => workKey === item?.workKey)?.tasks.find(({ kind }) => kind === active.target);
+      if (task && item) task.activeRepair = { season: item.season, episode: item.episode, progress: active.progress };
+    }
+    return works;
+  });
   handle(IPC.videoRepairProgress, (payload: { itemId: string; target?: VideoRepairTarget }) => {
     const target = payload?.target ?? '4k';
     if (!VIDEO_REPAIR_TARGETS.includes(target)) throw new Error('修复清晰度无效');

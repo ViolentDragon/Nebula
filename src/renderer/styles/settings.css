@@ -68,6 +68,20 @@
 .vod-settings__metric { display: grid; gap: 6px; }
 .vod-settings__repair progress { width: min(100%, 420px); height: 9px; accent-color: var(--accent); }
 
+
+.vod-settings__views { margin: 0 0 16px; }
+.vod-task-overview { display: grid; gap: 14px; min-width: 0; }
+.vod-task-overview p { margin: 0; }
+.vod-task-list { display: grid; gap: 10px; list-style: none; padding: 0; margin: 0; }
+.vod-task { display: grid; gap: 9px; min-width: 0; padding: 13px 15px; border: 1px solid var(--line-soft); border-radius: var(--control); background: var(--recess); }
+.vod-task h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.vod-task__line { display: grid; gap: 4px; min-width: 0; font-variant-numeric: tabular-nums; }
+.vod-task__status { display: flex; gap: 5px 12px; align-items: baseline; flex-wrap: wrap; }
+.vod-task__status strong { font-size: 13px; color: var(--secondary); }
+.vod-task__line small, .vod-task-overview small { color: var(--muted); }
+.vod-task__line progress { width: min(100%, 420px); height: 8px; accent-color: var(--accent); }
+.vod-task-overview__more { justify-self: start; }
+
 /* Settings type scale, slate surfaces, coral selection, and 8px spacing. */
 .online-source > fieldset { margin: 16px 0 0; }
 .online-source legend { color: var(--muted); font-size: 12px; }
@@ -172,6 +186,7 @@
 .source-card__name { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-bottom: 3px; }
 .source-card__name h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
 .source-card__meta { margin-top: 2px; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.source-card__address { white-space: normal; overflow-wrap: anywhere; user-select: text; }
 .source-card__error { margin: 4px 0 0; color: var(--bad); font-size: 12px; overflow-wrap: anywhere; }
 .source-card__confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 9px; margin-top: 10px; padding: 10px; border: 1px solid #75514d; border-radius: 7px; background: #352725; }
 .source-card__confirm p { margin: 3px 0 0; color: var(--bad); font-size: 12px; overflow-wrap: anywhere; }

@@ -104,6 +104,11 @@ export class VideoRepairQueue {
     return job;
   }
 
+  getActiveRepair(): { itemId: string; target: VideoRepairTarget; progress: VideoRepairProgress } | undefined {
+    const active = this.processing;
+    return active && { itemId: active.itemId, target: active.target, progress: active.progress };
+  }
+
   getProgress(item: MediaItem, target: VideoRepairTarget = '4k'): VideoRepairOverview {
     const episodes = this.repo.listVideoRepairEpisodes(item, target);
     const job = this.repo.listVideoRepairs(item.id).find((entry) => entry.target === target);

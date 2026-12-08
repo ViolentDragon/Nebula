@@ -43,6 +43,46 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 
+
+test('片源任务按作品与分集去重，汇总全库进行中和已完成记录', () => {
+  const repo = createRepository(':memory:');
+  const queuedSource = { ...source, id: 'queued-source' };
+  const disabledSource = { ...source, id: 'disabled-source', enabled: false };
+  try {
+    repo.insertSources([source, queuedSource, disabledSource]);
+    repo.upsertItems([
+      episode('active-one', 1, 1, '进行中的剧'),
+      episode('duplicate', 1, 1, '进行中的剧'),
+      episode('next-episode', 2, 1, '进行中的剧'),
+      episode('completed', 1, 2, '已经完成的剧'),
+      { ...episode('source-waiting', 1, 1, '等待核验的剧'), sourceId: queuedSource.id },
+      { ...episode('disabled', 1, 1, '停用的剧'), sourceId: disabledSource.id },
+      episode('untouched', 1, 1, '未加入任务的剧'),
+    ]);
+    for (const id of ['active-one', 'duplicate', 'completed', 'disabled']) repo.saveVodQuality(id, null);
+    for (const id of ['active-one', 'duplicate', 'completed']) {
+      repo.queueVideoRepair(id, '4k');
+      repo.saveVideoRepair({ ...repo.listVideoRepairs(id)[0]!, status: 'native' });
+    }
+    repo.queueVideoRepair('next-episode', '4k');
+    repo.saveVideoRepair({ ...repo.listVideoRepairs('next-episode')[0]!, status: 'running' });
+    repo.queueVideoRepair('next-episode', '2k');
+
+    const works = repo.listVodWorkActivity(['active-one'], [queuedSource.id]);
+    const counts = (title: string) => works.find((work) => work.title === title)?.tasks
+      .map(({ kind, total, running, queued, completed }) => [kind, total, running, queued, completed]);
+    assert.equal(works.length, 3);
+    assert.deepEqual(counts('进行中的剧'), [['scrape', 2, 1, 0, 1], ['2k', 2, 0, 1, 0], ['4k', 2, 1, 0, 1]]);
+    assert.deepEqual(counts('已经完成的剧'), [['scrape', 1, 0, 0, 1], ['4k', 1, 0, 0, 1]]);
+    assert.deepEqual(counts('等待核验的剧'), [['scrape', 1, 0, 1, 0]]);
+    const hidden = works.find((work) => work.title === '已经完成的剧')!;
+    repo.removeOnlineWorks([hidden.workKey]);
+    assert.equal(repo.listVodWorkActivity([], [queuedSource.id]).some(({ workKey }) => workKey === hidden.workKey), false);
+  } finally {
+    repo.close();
+  }
+});
+
 test('首次入库默认从首集开始，六小时刷新只将新集加入 4K 队列', async () => {
   const repo = createRepository(':memory:');
   const config: OnlineSourceConfig = { kind: 'online', url: 'https://example.com/playlist.m3u', vodOnly: true };
