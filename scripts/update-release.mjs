@@ -1,11 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { collectReleaseAssets, GitHubReleases } from './release-assets.mjs';
 import { buildWindows, localReleaseTags, maintainLocalRelease, withReleaseLock } from './pack-windows.mjs';
-import { latestReleaseTag, nextReleaseTag, packageVersion, tagForPackageVersion } from './release-version.mjs';
+import { compareVersions, latestReleaseTag, nextReleaseTag, packageVersion, tagForPackageVersion, versionParts } from './release-version.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const releaseDir = join(root, 'release');
@@ -140,8 +141,28 @@ function printAssets(assets) {
   for (const { path, size } of assets) console.log(`[update] ${path}（${size} 字节）`);
 }
 
+async function archivedRelease(pkg, requestedTag, archiveTags) {
+  const tag = requestedTag ?? latestReleaseTag('0.0.0', archiveTags);
+  if (!archiveTags.includes(tag)) throw new Error(requestedTag ? '找不到本地归档 ' + tag : 'release 目录内没有已打好的版本');
+  const files = collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true, requireAndroid: true });
+  const version = packageVersion(tag);
+  const installer = files.find(({ name }) => name === `${pkg.productName}-${version}-x64.exe`);
+  const manifest = files.find(({ name }) => name === 'latest.yml');
+  const metadata = manifest ? readFileSync(manifest.path, 'utf8') : '';
+  const manifestVersion = /^version:[ \t]+(\S+)/m.exec(metadata)?.[1];
+  const manifestDigest = /^sha512:[ \t]+(\S+)/m.exec(metadata)?.[1];
+  if (!installer || manifestVersion !== version || !manifestDigest) {
+    throw new Error(`${tag} 的 Windows 更新清单与归档版本不一致`);
+  }
+  const hash = createHash('sha512');
+  for await (const chunk of createReadStream(installer.path)) hash.update(chunk);
+  if (hash.digest('base64') !== manifestDigest) throw new Error(`${tag} 的 Windows 安装包校验失败`);
+  return { tag, files, version };
+}
+
 async function update(pkg, options) {
   const archiveTags = localReleaseTags(releaseDir);
+  const archived = options.upload ? await archivedRelease(pkg, options.tag, archiveTags) : null;
   if (options['package-only']) {
     const tags = git('tag', '--list').split('\n');
     const tag = nextReleaseTag(pkg.version, [...tags, ...archiveTags]);
@@ -221,6 +242,30 @@ async function update(pkg, options) {
     }
   };
 
+  if (archived) {
+    const { tag: archiveTag, files, version } = archived;
+    const ref = `refs/tags/${archiveTag}`;
+    if (remoteRefs.has(ref) && !localTags.includes(archiveTag)) {
+      run('git', ['fetch', '--no-tags', 'origin', `${ref}:${ref}`]);
+    } else if (!localTags.includes(archiveTag)) {
+      if (hasChanges()) throw new Error('首次上传该版本前，请先提交与归档对应的源码改动');
+      if (remoteTip && !isAncestor(remoteTip, 'HEAD')) {
+        throw new Error(`远端 ${branch} 包含本地尚未合入的提交，请先同步分支`);
+      }
+      if (compareVersions(versionParts(version), versionParts(pkg.version)) < 0) {
+        throw new Error(`${archiveTag} 早于当前源码版本，上传前需要定位该归档对应的 Git 标签`);
+      }
+      if (version !== pkg.version) {
+        npm('version', version, '--no-git-tag-version', '--ignore-scripts');
+        run('git', ['add', '--', 'package.json', 'package-lock.json']);
+        run('git', ['commit', '-m', `release: ${archiveTag}`]);
+      }
+      run('git', ['tag', archiveTag]);
+    }
+    console.log(`[update] 正在上传 release/${archiveTag} 的现成软件包`);
+    return publish(archiveTag, files);
+  }
+
   const resumeHead = !options.resume && localTags.includes(tag) && !hasChanges()
     && git('rev-parse', `${localRef}^{commit}`) === git('rev-parse', 'HEAD')
     && (pendingRelease(tag).record || !remoteRefs.has(localRef));
@@ -253,6 +298,7 @@ try {
   const { values } = parseArgs({ options: {
     'commit-only': { type: 'boolean' },
     'publish': { type: 'boolean' },
+    'upload': { type: 'boolean' },
     'resume': { type: 'boolean' },
     'package-only': { type: 'boolean' },
     'list-assets': { type: 'boolean' },
@@ -262,7 +308,8 @@ try {
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('update-release.cmd 或 --commit-only             直接提交当前工作区');
+    console.log('update-release.cmd 或 --upload                  上传 release 目录最新的现成软件包');
+    console.log('update-release.cmd --commit-only                 直接提交当前工作区');
     console.log('update-release.cmd --publish                    构建当前最新版本、提交并发布');
     console.log('update-release.cmd --resume --tag v1.0           继续发布指定版本');
     console.log('npm run update -- --list-assets [--tag v1.0]      预览本地发布附件');
@@ -270,9 +317,10 @@ try {
     console.log('npm run update -- --package-only                  本地构建下一版 Android 和 Windows、同步 desktop');
     console.log('npm run update -- --reauth-on-workflow-error   工作流写入被拒绝时重新授权并重试');
   } else {
-    const modes = ['commit-only', 'publish', 'resume', 'package-only', 'list-assets', 'assets-only'].filter((key) => values[key]);
-    if (modes.length > 1 || (values.tag !== undefined && !values.resume && !values['list-assets'] && !values['assets-only'])) {
-      throw new Error('请选择一种模式。--tag 适用于续传、附件预览和补传');
+    const modes = ['commit-only', 'publish', 'upload', 'resume', 'package-only', 'list-assets', 'assets-only'].filter((key) => values[key]);
+    const acceptsTag = values.upload || values.resume || values['list-assets'] || values['assets-only'];
+    if (modes.length > 1 || (values.tag !== undefined && !acceptsTag)) {
+      throw new Error('请选择一种模式。--tag 适用于上传、续传、附件预览和补传');
     }
     if (values.tag !== undefined && (!values.tag.startsWith('v') || !packageVersion(values.tag))) {
       throw new Error('请输入 v1.0 或 v0.1.13 格式的版本标签');

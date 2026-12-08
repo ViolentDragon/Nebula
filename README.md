@@ -78,7 +78,9 @@ Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 Med
 
 ### 一键打包和发布
 
-在 Windows 双击 `update-release.cmd`，或运行 `update-release.cmd --commit-only`，直接提交当前工作区的新增、修改和删除。
+在 Windows 双击 `update-release.cmd` 或运行 `update-release.cmd --upload`，上传 `release/` 中最新归档里的 Windows 安装包、便携包、更新清单和 Android APK。可用 `--tag v1.1` 指定已打好的归档。首次发布会为对应版本创建 Git 标签。
+
+运行 `update-release.cmd --commit-only`，直接提交当前工作区的新增、修改和删除。
 
 运行 `update-release.cmd --publish` 或 `npm run update`，可从当前源码构建并验证 Android 与 Windows 软件包，同步本地目录，再提交、推送并发布 GitHub Release。脚本按已有标签和本地版本目录取号。当前发布提交上的失败任务可重试，有更新改动时会优先构建新版本。续传指定版本可用 `update-release.cmd --resume --tag v1.0`。
 

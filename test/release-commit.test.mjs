@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-test('一键提交收录当前工作区的修改、新增和删除，保留待发布记录', { skip: process.platform !== 'win32' }, (t) => {
+test('仅提交模式收录当前工作区的修改、新增和删除，保留待发布记录', { skip: process.platform !== 'win32' }, (t) => {
   const parent = realpathSync(tmpdir());
   const temp = mkdtempSync(join(parent, 'nebula-commit-test-'));
   t.after(() => {
@@ -51,7 +51,7 @@ test('一键提交收录当前工作区的修改、新增和删除，保留待�
   const run = (...flags) => execFileSync('cmd.exe', ['/d', '/c', 'update-release.cmd', ...flags], {
     cwd: temp, input: '\r\n', encoding: 'utf8', windowsHide: true, timeout: 30_000,
   });
-  run();
+  run('--commit-only');
   assert.equal(git('show', 'HEAD:keep.txt'), '最终内容');
   assert.equal(git('show', 'HEAD:new.txt'), '新文件');
   assert.equal(git('ls-tree', '--name-only', 'HEAD', 'delete.txt'), '');
