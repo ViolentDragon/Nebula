@@ -2,7 +2,7 @@
 setlocal
 pushd "%~dp0" || exit /b 1
 if "%~1"=="" (
-  call npm.cmd run update -- --upload --reauth-on-workflow-error
+  call npm.cmd run update -- --publish --reauth-on-workflow-error
 ) else (
   call npm.cmd run update -- --reauth-on-workflow-error %*
 )

@@ -78,11 +78,11 @@ Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 Med
 
 ### 一键打包和发布
 
-在 Windows 双击 `update-release.cmd` 或运行 `update-release.cmd --upload`，上传 `release/` 中最新归档里的 Windows 安装包、便携包、更新清单和 Android APK。可用 `--tag v1.1` 指定已打好的归档。首次发布会为对应版本创建 Git 标签。
+在 Windows 双击 `update-release.cmd`，或运行 `update-release.cmd --publish` / `npm run update`。脚本按已有标签和本地归档取号，先提交和推送最新源码，再构建并验证 Windows 安装版、Windows 便携版和 Android APK，将同一批产物同步到 `release/desktop`、`release/android` 和本次版本归档。三个软件包齐全后推送版本标签，并在 GitHub 核对附件后公开 Release。
 
-运行 `update-release.cmd --commit-only`，直接提交当前工作区的新增、修改和删除。
+推送、构建或上传中断时，直接重跑可继续当前发布。如果工作区有更新改动，会为最新源码取下一个版本号。也可以通过 `update-release.cmd --resume --tag v1.0` 指定待发布版本。
 
-运行 `update-release.cmd --publish` 或 `npm run update`，可从当前源码构建并验证 Android 与 Windows 软件包，同步本地目录，再提交、推送并发布 GitHub Release。脚本按已有标签和本地版本目录取号。当前发布提交上的失败任务可重试，有更新改动时会优先构建新版本。续传指定版本可用 `update-release.cmd --resume --tag v1.0`。
+运行 `update-release.cmd --upload` 可上传现成的最新归档，或用 `--tag v1.1` 指定归档。运行 `update-release.cmd --commit-only` 可直接提交当前工作区。
 
 新版本从 `v1.0` 开始，依次递增至 `v1.10`，再进入 `v2.0`，后续主版本沿用此规则。发布标签与归档目录使用两段编号，Windows 软件包内部使用三段版本（例如 `1.10.0`）。
 

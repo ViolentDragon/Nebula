@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -55,31 +55,39 @@ function pendingRelease(tag) {
   return { file, record: null };
 }
 
-function removeVersionOutput(output) {
-  if (dirname(output) !== realpathSync(releaseDir) || !lstatSync(output).isDirectory() || realpathSync(output) !== output) {
-    throw new Error(`无法安全清理 ${output}`);
+function removeBuildStage(stage) {
+  if (dirname(stage) !== realpathSync(releaseDir) || !lstatSync(stage).isDirectory() || realpathSync(stage) !== stage) {
+    throw new Error(`无法安全清理打包临时目录：${stage}`);
   }
-  rmSync(output, { recursive: true, force: true });
+  rmSync(stage, { recursive: true, force: true, maxRetries: 2 });
 }
 
-function packageLocal(tag, productName) {
+function syncLocalRelease(tag, productName) {
+  maintainLocalRelease(releaseDir, tag.slice(1), productName, { includeAndroid: true });
+  return collectReleaseAssets(releaseDir, tag, productName, { requireWindows: true, requireAndroid: true });
+}
+
+async function packageLocal(tag, productName, verifySource) {
   const version = packageVersion(tag);
-  const output = join(realpathSync(releaseDir), tag);
+  const release = realpathSync(releaseDir);
+  const output = join(release, tag);
   if (lstatSync(output, { throwIfNoEntry: false })) throw new Error(`版本目录已存在：${output}`);
   npm('run', 'typecheck');
+  const stage = mkdtempSync(join(release, '.pack-'));
+  const stagedOutput = join(stage, tag);
   try {
     run('powershell.exe', ['-NoProfile', '-File', join(root, 'scripts', 'build-android.ps1'),
-      '-OutputDirectory', join(output, 'android')]);
+      '-OutputDirectory', join(stagedOutput, 'android')]);
     buildWindows(['--publish=never', `--config.extraMetadata.version=${version}`,
-      `--config.directories.output=${output}`]);
+      `--config.directories.output=${stagedOutput}`]);
     npm('test');
-    collectReleaseAssets(releaseDir, tag, productName, { requireWindows: true, requireAndroid: true });
-    maintainLocalRelease(releaseDir, tag.slice(1), productName, { includeAndroid: true });
-  } catch (error) {
-    if (existsSync(output)) removeVersionOutput(output);
-    throw error;
+    await archivedRelease(productName, tag, [tag], stage);
+    verifySource?.();
+    renameSync(stagedOutput, output);
+  } finally {
+    removeBuildStage(stage);
   }
-  return collectReleaseAssets(releaseDir, tag, productName, { requireWindows: true, requireAndroid: true });
+  return syncLocalRelease(tag, productName);
 }
 
 function pushGit(args) {
@@ -100,27 +108,20 @@ function workflowPermissionDenied(stderr) {
     && /without\s+(?:the\s+)?[`'"]?workflows?[`'"]?\s+(?:scope|permission)/i.test(stderr);
 }
 
-async function pushRelease(branch, tag, commit, updateBranch, reauthorize) {
-  const args = ['push', '--atomic', 'origin', `refs/tags/${tag}`];
-  if (updateBranch) args.push(`${commit}:refs/heads/${branch}`);
-  try {
-    let result = await pushGit(args);
-    if (reauthorize && result.code !== null && result.code !== 0 && workflowPermissionDenied(result.stderr)) {
-      console.log('[update] GitHub 凭据缺少工作流写权限。请在浏览器中确认 GitHub 授权，完成后会重试当前版本。');
-      run('git', ['credential-manager', 'github', 'login', '--browser', '--force']);
-      result = await pushGit(args);
-    }
-    if (result.code !== 0) {
-      if (workflowPermissionDenied(result.stderr)) {
-        console.error('[update] 请使用有仓库写入和工作流写入权限的 GitHub 凭据，再运行 update-release.cmd。');
-      }
-      throw new Error('git push 失败');
-    }
-  } catch (error) {
-    console.error(`[update] ${tag} 已保存在本地。排除推送问题后可重新运行，本次版本会继续推送。`);
-    throw error;
+async function pushRefs(refs, reauthorize) {
+  const args = ['push', '--atomic', 'origin', ...refs];
+  let result = await pushGit(args);
+  if (reauthorize && result.code !== null && result.code !== 0 && workflowPermissionDenied(result.stderr)) {
+    console.log('[update] GitHub 凭据缺少工作流写权限。请在浏览器中确认 GitHub 授权，完成后会重试推送。');
+    run('git', ['credential-manager', 'github', 'login', '--browser', '--force']);
+    result = await pushGit(args);
   }
-  console.log(`[update] ${tag} 已推送，开始上传本地程序包。`);
+  if (result.code !== 0) {
+    if (workflowPermissionDenied(result.stderr)) {
+      console.error('[update] 请使用有仓库写入和工作流写入权限的 GitHub 凭据，再运行 update-release.cmd。');
+    }
+    throw new Error('git push 失败');
+  }
 }
 
 function githubToken(pushUrl) {
@@ -141,12 +142,12 @@ function printAssets(assets) {
   for (const { path, size } of assets) console.log(`[update] ${path}（${size} 字节）`);
 }
 
-async function archivedRelease(pkg, requestedTag, archiveTags) {
+async function archivedRelease(productName, requestedTag, archiveTags, directory = releaseDir) {
   const tag = requestedTag ?? latestReleaseTag('0.0.0', archiveTags);
   if (!archiveTags.includes(tag)) throw new Error(requestedTag ? '找不到本地归档 ' + tag : 'release 目录内没有已打好的版本');
-  const files = collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true, requireAndroid: true });
+  const files = collectReleaseAssets(directory, tag, productName, { requireWindows: true, requireAndroid: true });
   const version = packageVersion(tag);
-  const installer = files.find(({ name }) => name === `${pkg.productName}-${version}-x64.exe`);
+  const installer = files.find(({ name }) => name === `${productName}-${version}-x64.exe`);
   const manifest = files.find(({ name }) => name === 'latest.yml');
   const metadata = manifest ? readFileSync(manifest.path, 'utf8') : '';
   const manifestVersion = /^version:[ \t]+(\S+)/m.exec(metadata)?.[1];
@@ -162,12 +163,15 @@ async function archivedRelease(pkg, requestedTag, archiveTags) {
 
 async function update(pkg, options) {
   const archiveTags = localReleaseTags(releaseDir);
-  const archived = options.upload ? await archivedRelease(pkg, options.tag, archiveTags) : null;
+  const reservedTags = readdirSync(releaseDir)
+    .map((name) => /^\.pending-release-(v[\d.]+)\.json$/.exec(name)?.[1])
+    .filter((tag) => tag && versionParts(tag));
+  const archived = options.upload ? await archivedRelease(pkg.productName, options.tag, archiveTags) : null;
   if (options['package-only']) {
     const tags = git('tag', '--list').split('\n');
-    const tag = nextReleaseTag(pkg.version, [...tags, ...archiveTags]);
+    const tag = nextReleaseTag(pkg.version, [...tags, ...archiveTags, ...reservedTags]);
     console.log(`[update] 准备构建 ${tag}`);
-    const files = packageLocal(tag, pkg.productName);
+    const files = await packageLocal(tag, pkg.productName);
     printAssets(files);
     return;
   }
@@ -205,31 +209,44 @@ async function update(pkg, options) {
       return [ref, hash];
     }));
   const remoteTip = remoteRefs.get(branchRef);
+  const reauthorize = options['reauth-on-workflow-error'] && /^https:\/\//i.test(pushUrl);
   const isAncestor = (older, newer) => spawnSync('git', ['merge-base', '--is-ancestor', older, newer],
     { cwd: root, windowsHide: true }).status === 0;
 
   const localTags = git('tag', '--list').split('\n').filter(Boolean);
   const currentTag = tagForPackageVersion(pkg.version);
   const legacyTag = `v${pkg.version}`;
-  const tag = options.tag ?? (localTags.includes(currentTag) ? currentTag : legacyTag);
+  const tag = options.tag ?? (!localTags.includes(currentTag) && localTags.includes(legacyTag) ? legacyTag : currentTag);
   const localRef = `refs/tags/${tag}`;
-  const publish = async (releaseTag, files) => {
+
+  function releaseRecord(releaseTag) {
     const pending = pendingRelease(releaseTag);
     if (pending.record && (pending.record.tag !== releaseTag || pending.record.repo !== repo || pending.record.branch !== branch)) {
       throw new Error('待发布版本与当前分支或仓库不一致');
     }
+    return pending;
+  }
+
+  const publish = async (releaseTag, files) => {
+    const pending = releaseRecord(releaseTag);
+    const ref = `refs/tags/${releaseTag}`;
+    const commit = git('rev-parse', `${ref}^{commit}`);
+    if (pending.record?.commit && pending.record.commit !== commit) {
+      throw new Error(`标签 ${releaseTag} 与已构建的源码提交不同`);
+    }
     printAssets(files);
     if (!pending.record) writeFileSync(pending.file, JSON.stringify({ tag: releaseTag, repo, branch }), { flag: 'wx' });
     try {
-      const ref = `refs/tags/${releaseTag}`;
       if (!remoteRefs.has(ref)) {
-        const commit = git('rev-parse', `${ref}^{commit}`);
-        const updateBranch = commit === git('rev-parse', 'HEAD');
-        if (updateBranch ? remoteTip && !isAncestor(remoteTip, commit) : !remoteTip || !isAncestor(commit, remoteTip)) {
+        const pushedCommit = remoteRefs.get(branchRef);
+        const updateBranch = pushedCommit !== commit && commit === git('rev-parse', 'HEAD');
+        if (updateBranch ? pushedCommit && !isAncestor(pushedCommit, commit) : !pushedCommit || !isAncestor(commit, pushedCommit)) {
           throw new Error(`请先同步分支 ${branch}，再重试发布 ${releaseTag}`);
         }
-        await pushRelease(branch, releaseTag, commit, updateBranch,
-          options['reauth-on-workflow-error'] && /^https:\/\//i.test(pushUrl));
+        const refs = [ref];
+        if (updateBranch) refs.push(`${commit}:${branchRef}`);
+        await pushRefs(refs, reauthorize);
+        github.token = githubToken(pushUrl) ?? github.token;
       } else if (remoteRefs.get(ref) !== git('rev-parse', ref)) {
         throw new Error(`远端 ${releaseTag} 与本地标签不同`);
       }
@@ -266,32 +283,74 @@ async function update(pkg, options) {
     return publish(archiveTag, files);
   }
 
-  const resumeHead = !options.resume && localTags.includes(tag) && !hasChanges()
-    && git('rev-parse', `${localRef}^{commit}`) === git('rev-parse', 'HEAD')
-    && (pendingRelease(tag).record || !remoteRefs.has(localRef));
-  if (options.resume || resumeHead) {
-    if (!localTags.includes(tag)) throw new Error(`本地标签 ${tag} 不存在`);
-    console.log(`[update] 继续发布已提交的 ${tag}。`);
-    return publish(tag, collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true, requireAndroid: true }));
+  async function buildAndPublish(releaseTag, commit) {
+    const verifySource = () => {
+      if (git('rev-parse', 'HEAD') !== commit || git('symbolic-ref', '--short', 'HEAD') !== branch || hasChanges()) {
+        throw new Error('发布源码准备后工作区又有改动，请重新运行以发布最新源码');
+      }
+    };
+    try {
+      verifySource();
+      if (remoteTip !== commit) {
+        if (remoteTip && !isAncestor(remoteTip, commit)) {
+          throw new Error(`远端 ${branch} 包含本地尚未合入的提交，请先同步分支`);
+        }
+        await pushRefs([`${commit}:${branchRef}`], reauthorize);
+        remoteRefs.set(branchRef, commit);
+        github.token = githubToken(pushUrl) ?? github.token;
+      }
+      console.log(`[update] 最新源码已推送 ${commit.slice(0, 12)}，开始准备 ${releaseTag} 软件包。`);
+      verifySource();
+
+      let assets;
+      if (existsSync(join(releaseDir, releaseTag))) {
+        await archivedRelease(pkg.productName, releaseTag, [releaseTag]);
+        verifySource();
+        assets = syncLocalRelease(releaseTag, pkg.productName);
+      } else {
+        assets = await packageLocal(releaseTag, pkg.productName, verifySource);
+      }
+      verifySource();
+      run('git', ['tag', releaseTag, commit]);
+      await publish(releaseTag, assets);
+    } catch (error) {
+      console.error(`[update] 已保留 ${releaseTag} 的发布进度。可在排除问题后重新运行。`);
+      throw error;
+    }
   }
 
-  if (remoteTip && !isAncestor(remoteTip, 'HEAD')) {
+  const pending = pendingRelease(tag).record;
+  const head = git('rev-parse', 'HEAD');
+  const clean = !hasChanges();
+  const newestArchive = archiveTags.every((archive) => compareVersions(versionParts(archive), versionParts(tag)) <= 0);
+  if (localTags.includes(tag) && (options.resume || (clean && newestArchive && git('rev-parse', `${localRef}^{commit}`) === head
+      && (pending || !remoteRefs.has(localRef))))) {
+    console.log(`[update] 继续发布已构建的软件包 ${tag}。`);
+    return publish(tag, collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true, requireAndroid: true }));
+  }
+  if (pending?.commit === head && clean && newestArchive && packageVersion(tag) === pkg.version && !remoteRefs.has(localRef)) {
+    releaseRecord(tag);
+    return buildAndPublish(tag, head);
+  }
+  if (options.resume) throw new Error(`找不到当前提交可续传的发布版本 ${tag}`);
+
+  if (remoteTip && !isAncestor(remoteTip, head)) {
     throw new Error(`远端 ${branch} 包含本地尚未合入的提交，请先同步分支`);
   }
   git('var', 'GIT_AUTHOR_IDENT');
   git('var', 'GIT_COMMITTER_IDENT');
   const remoteTags = [...remoteRefs.keys()].filter((ref) => ref.startsWith('refs/tags/'))
     .map((ref) => ref.slice('refs/tags/'.length));
-  const nextTag = nextReleaseTag(pkg.version, [...localTags, ...remoteTags, ...archiveTags]);
+  const nextTag = nextReleaseTag(pkg.version, [...localTags, ...remoteTags, ...archiveTags, ...reservedTags]);
   console.log(`[update] 准备发布 ${nextTag} 到 ${repo} 的 ${branch} 分支`);
-  collectReleaseAssets(releaseDir, nextTag, pkg.productName);
-  run('git', ['status', '--short']);
-  const assets = packageLocal(nextTag, pkg.productName);
+  const nextPending = releaseRecord(nextTag);
+  if (nextPending.record) throw new Error(`${nextTag} 已有待发布记录`);
   npm('version', packageVersion(nextTag), '--no-git-tag-version', '--ignore-scripts');
   run('git', ['add', '--all']);
   run('git', ['commit', '-m', `release: ${nextTag}`]);
-  run('git', ['tag', nextTag]);
-  await publish(nextTag, assets);
+  const commit = git('rev-parse', 'HEAD');
+  writeFileSync(nextPending.file, JSON.stringify({ tag: nextTag, repo, branch, commit }), { flag: 'wx' });
+  await buildAndPublish(nextTag, commit);
 }
 
 try {
@@ -308,9 +367,9 @@ try {
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('update-release.cmd 或 --upload                  上传 release 目录最新的现成软件包');
+    console.log('update-release.cmd 或 --publish                 提交并推送最新源码，构建、同步并发布三个程序包');
+    console.log('update-release.cmd --upload                      上传 release 目录最新的现成软件包');
     console.log('update-release.cmd --commit-only                 直接提交当前工作区');
-    console.log('update-release.cmd --publish                    构建当前最新版本、提交并发布');
     console.log('update-release.cmd --resume --tag v1.0           继续发布指定版本');
     console.log('npm run update -- --list-assets [--tag v1.0]      预览本地发布附件');
     console.log('npm run update -- --assets-only [--tag v1.0]      为已发布版本补传平台软件包');
