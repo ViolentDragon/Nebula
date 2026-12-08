@@ -11,7 +11,6 @@ import {
   type ExternalPlayerInfo,
   type Genre,
   type MediaItem,
-  type OnlineCatalogCategory,
   type PlayerConfig,
   type PlayerEngine,
   type PlayerState,
@@ -37,11 +36,13 @@ import { OnlineSourceForm } from './OnlineSourceForm';
 import { OnlineSearchResults } from './OnlineSearchResults';
 import { MediaSourceBadges, mediaOrigins } from './MediaSourceBadges';
 import { FavoriteButton, FavoritesPage } from './FavoritesPage';
+import { Poster } from './Poster';
 import type { FavoriteAction, FavoriteSelection, FavoriteUpdate, FavoritesState } from '../shared/favorites';
 import type { VodSearchHit, VodSelection } from '../shared/vod-search';
-import { ONLINE_CATALOG_LABELS, type OnlineImportResult } from '../shared/online-sources';
+import type { OnlineImportResult } from '../shared/online-sources';
 import { TmdbAttribution } from './TmdbSettings';
 import { ScrapeSettings } from './ScrapeSettings';
+import { VodSourceSettings } from './VodSourceSelector';
 import { MobileSyncSettings } from './MobileSyncSettings';
 import { usePointerMotion } from './motion';
 import { DEFAULT_LIBRARY_MENU, type LibraryMenuKey } from '../shared/library-menu';
@@ -56,10 +57,12 @@ type SeriesData = { summary: SeriesSummary; items: MediaItem[] };
 type ResumePoint = { item: MediaItem; position: number };
 type SeriesPageData = SeriesData & { resume?: ResumePoint };
 type WatchSelection = { item: MediaItem; series: SeriesData | null };
+type EpisodeOrder = 'asc' | 'desc';
+type EpisodeSort = { order: EpisodeOrder; onChange: (order: EpisodeOrder) => void };
 type ViewPosition = { top: number; trigger: HTMLElement | null; key?: string };
 
 type NavKey = LibraryMenuKey | 'settings';
-type SettingsSection = 'profile' | 'system' | 'sources' | 'playback' | 'tmdb' | 'mobile' | 'updates';
+type SettingsSection = 'profile' | 'system' | 'sources' | 'playback' | 'vod-sources' | 'tmdb' | 'mobile' | 'updates';
 type AddSourceSelection = 'cloud' | 'local' | 'webdav' | 'online' | CloudDriveId;
 type Subpage =
   | { kind: 'add'; selection: AddSourceSelection }
@@ -95,6 +98,7 @@ const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconN
   { id: 'system', label: '系统', icon: 'settings' },
   { id: 'sources', label: '存储源', icon: 'sources' },
   { id: 'playback', label: '播放设置', icon: 'play' },
+  { id: 'vod-sources', label: '片源与刮削', icon: 'link' },
   { id: 'tmdb', label: '自动刮削', icon: 'scan' },
   { id: 'mobile', label: '手机同步', icon: 'link' },
   { id: 'updates', label: '关于与更新', icon: 'info' },
@@ -135,51 +139,6 @@ function epLabel(item: MediaItem): string {
   return `${s}${e}`;
 }
 
-function Poster({ item, big }: { item: MediaItem | SeriesSummary | null; big?: boolean }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [loaded, setLoaded] = useState<{ owner: string; posterId: string | null; url: string; poster: boolean } | null>(null);
-  const [invalid, setInvalid] = useState<string | null>(null);
-  const [invalidPosterItem, setInvalidPosterItem] = useState<string | null>(null);
-  const id = item && ('artworkId' in item ? item.artworkId : item.id);
-  const poster = item?.poster !== invalid ? item?.poster : null;
-  const posterId = item?.posterItemId !== invalidPosterItem ? item?.posterItemId ?? null : null;
-  const title = item?.title ?? '';
-  const hue = [...title].reduce((sum, char) => (sum * 11 + (char.codePointAt(0) ?? 0)) % 360, 42);
-  useEffect(() => {
-    if (!id || (poster && !posterId) || !ref.current) return;
-    let live = true;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting) return;
-      observer.disconnect();
-      const load = (key: string) => call<string | null>(IPC.libraryArtwork, { id: key }).catch(() => null);
-      void (async () => {
-        const sidecar = posterId ? await load(posterId) : null;
-        if (!live) return;
-        const url = sidecar ?? (poster ? null : await load(id));
-        if (live && url) setLoaded({ owner: id, posterId, url, poster: Boolean(sidecar) });
-      })();
-    }, { rootMargin: '120px' });
-    observer.observe(ref.current);
-    return () => {
-      live = false;
-      observer.disconnect();
-    };
-  }, [id, poster, posterId]);
-  const remote = loaded?.owner === id && loaded.posterId === posterId && loaded.url !== invalid ? loaded : null;
-  const src = (remote?.poster ? remote.url : poster) || remote?.url;
-  const promotional = Boolean(poster || remote?.poster);
-  return (
-    <div ref={ref} className={`poster ${big ? 'poster--big' : ''} ${promotional ? 'poster--artwork' : ''}`} style={{ '--poster-hue': hue } as React.CSSProperties} aria-hidden="true">
-      {src ? <img src={src} alt="" loading="lazy" onError={() => {
-        setInvalid(src);
-        if (remote?.poster && posterId) setInvalidPosterItem(posterId);
-      }} /> : (
-        <span className="poster__initial">{title}</span>
-      )}
-    </div>
-  );
-}
-
 export default function App() {
   const appMotion = usePointerMotion();
   const [nav, setNav] = useState<NavKey>('all');
@@ -189,7 +148,6 @@ export default function App() {
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<'added' | 'title' | 'year' | 'rating'>('added');
   const [genre, setGenre] = useState<GenreFilter>('');
-  const [onlineCategory, setOnlineCategory] = useState<OnlineCatalogCategory>('all');
   const [page, setPage] = useState(0);
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -203,6 +161,10 @@ export default function App() {
   const [detail, setDetail] = useState<SeriesPageData | null>(null);
   const [player, setPlayer] = useState<PlayerState | null>(null);
   const [watch, setWatch] = useState<WatchSelection | null>(null);
+  const [watchOpen, setWatchOpen] = useState(false);
+  const [lastOnlineItem, setLastOnlineItem] = useState<MediaItem | null>(null);
+  const [episodeOrder, setEpisodeOrder] = useState<EpisodeOrder>('desc');
+  const episodeSort: EpisodeSort = { order: episodeOrder, onChange: setEpisodeOrder };
   const [scan, setScan] = useState<ScanProgress | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -217,12 +179,16 @@ export default function App() {
   const [playError, setPlayError] = useState<{ item: MediaItem; message: string } | null>(null);
   const [subpage, setSubpage] = useState<Subpage | null>(null);
   const inlineVideo = window.nebula?.inlineVideo === true;
-  const watching = watch !== null;
+  const watching = watchOpen && watch !== null;
   const watchPlayer = watch && player?.itemId === watch.item.id ? player : null;
+  const onlineWatch = watch && sourceKinds.get(watch.item.sourceId) === 'online' ? watch : null;
+  const onlineItem = onlineWatch?.item ?? lastOnlineItem;
+  const backgroundWatch = !watching && watch && (busy === watch.item.id ||
+    (watchPlayer && watchPlayer.status !== 'idle' && watchPlayer.status !== 'ended')) ? watch : null;
   const isLive = nav === 'live';
   const livePlayer = isLive && player?.itemId?.startsWith('live:') ? player : null;
   const liveVideo = useRef<HTMLVideoElement>(null);
-  const playbackFullscreen = watchPlayer?.fullscreen === true || livePlayer?.fullscreen === true;
+  const playbackFullscreen = (watching && watchPlayer?.fullscreen === true) || livePlayer?.fullscreen === true;
   const playRequest = useRef(0);
   const playActive = useRef(false);
   const watchReturn = useRef<ViewPosition | null>(null);
@@ -255,7 +221,7 @@ export default function App() {
   }, []);
 
   const openSubpage = (next: Subpage) => {
-    if (watch) closeWatch();
+    setWatchOpen(false);
     ++detailRequest.current;
     setDetailPending(null);
     subpageReturn.current = capturePosition();
@@ -336,10 +302,10 @@ export default function App() {
         group: isCatalog ? 'catalog' : 'item',
       };
       const keyword = search.trim();
-      if (nav === 'online') query.onlineCategory = onlineCategory;
+      if (nav === 'online') query.onlineCategory = 'all';
       else if (nav !== 'all' && (!isCatalog || !keyword)) query.section = nav;
       if (keyword) query.search = keyword;
-      if (isCatalog && genre) query.genre = genre;
+      if (isCatalog && nav !== 'online' && genre) query.genre = genre;
       const res = await call<BrowseResult>(IPC.libraryBrowse, query);
       if (request !== libraryRequest.current) return;
       const lastPage = Math.max(0, Math.ceil(res.total / PAGE_SIZE) - 1);
@@ -354,7 +320,7 @@ export default function App() {
     } finally {
       if (request === libraryRequest.current) setLoading(false);
     }
-  }, [nav, sort, isCatalog, search, genre, page, onlineCategory]);
+  }, [nav, sort, isCatalog, search, genre, page]);
 
   const loadContinue = useCallback(async () => {
     setContinueLoading(true);
@@ -412,6 +378,14 @@ export default function App() {
         : updates.length + ' 部收藏剧集有更新');
     });
   }, [loadFavorites, notify]);
+
+  useEffect(() => {
+    if (nav !== 'favorites' || isBrowserPreview) return;
+    void loadFavorites();
+    return api.on<{ reason: string }>(IPC.evLibrary, ({ reason }) => {
+      if (reason === 'scan-done' || reason === 'tmdb-sync') void loadFavorites();
+    });
+  }, [nav, loadFavorites]);
 
   useEffect(() => {
     void loadSources();
@@ -477,6 +451,7 @@ export default function App() {
     playActive.current = false;
     ++playRequest.current;
     setWatch(null);
+    setWatchOpen(false);
     setPlayer(null);
     setBusy(null);
     setPlayError(null);
@@ -487,6 +462,10 @@ export default function App() {
   const startLive = useCallback(async (channel: LiveStream & { id: string }) => {
     playActive.current = true;
     const request = ++playRequest.current;
+    setWatch(null);
+    setWatchOpen(false);
+    setBusy(null);
+    setPlayError(null);
     setPlayer(null);
     try {
       await call(IPC.playLive, channel);
@@ -498,15 +477,25 @@ export default function App() {
     }
   }, []);
 
-  const closeWatch = () => {
-    stopPlayback();
+  const leaveWatch = () => {
+    setWatchOpen(false);
     detailReturn.current = null;
     subpageReturn.current = null;
     setDetail(null);
     setSubpage(null);
   };
 
+  const continueWatch = useCallback(() => {
+    watchReturn.current = capturePosition();
+    setWatchOpen(true);
+  }, [capturePosition]);
+
   const play = useCallback(async (item: MediaItem, series: SeriesData | null = null, restart = false) => {
+    if (backgroundWatch?.item.id === item.id && !restart && watchPlayer?.status !== 'error') {
+      continueWatch();
+      return;
+    }
+    if (watch && !watching && watch.item.id !== item.id) stopPlayback();
     const request = ++playRequest.current;
     playActive.current = true;
     setBusy(item.id);
@@ -516,6 +505,7 @@ export default function App() {
     if (inApp) {
       watchReturn.current ??= detailReturn.current ?? subpageReturn.current ?? capturePosition();
       setWatch({ item, series });
+      setWatchOpen(true);
       if (!series && item.seriesKey) {
         void call<SeriesData | null>(IPC.librarySeries, { key: item.seriesKey, onlineOnly: isOnline }).then((data) => {
           if (data && request === playRequest.current) setWatch({ item, series: data });
@@ -529,10 +519,12 @@ export default function App() {
         playActive.current = false;
         watchReturn.current = null;
         setWatch(null);
+        setWatchOpen(false);
         setPlayer(null);
         notify(result.message);
-      } else if (result.mode === 'mpv' && !inApp) {
-        notify(result.message);
+      } else if (result.mode === 'mpv') {
+        if (inApp && sourceKinds.get(item.sourceId) === 'online') setLastOnlineItem(item);
+        if (!inApp) notify(result.message);
       }
     } catch (error) {
       if (request === playRequest.current) {
@@ -541,7 +533,8 @@ export default function App() {
     } finally {
       if (request === playRequest.current) setBusy(null);
     }
-  }, [capturePosition, inlineVideo, isOnline, notify, settings?.player.engine]);
+  }, [backgroundWatch, capturePosition, continueWatch, inlineVideo, isOnline, notify, settings?.player.engine,
+    sourceKinds, stopPlayback, watch, watching, watchPlayer?.status]);
 
   const playerCmd: PlayerCommand = useCallback(async (command: string, value?: number | string) => {
     try {
@@ -551,15 +544,15 @@ export default function App() {
     }
   }, []);
 
-  const canUsePlaybackKeys = player?.status === "playing" || player?.status === "paused";
-  const playerFullscreen = player?.fullscreen === true;
+  const canUsePlaybackKeys = (!watch || watching) && (player?.status === 'playing' || player?.status === 'paused');
+  const playerFullscreen = (!watch || watching) && player?.fullscreen === true;
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
       const shortcut = PLAYBACK_SHORTCUTS.find(({ code }) => code === event.code);
       if (!shortcut) return;
-      if (isLive && shortcut.command === 'seek-relative') return;
+      if (isLive && !watching && shortcut.command === 'seek-relative') return;
       const video = liveVideo.current;
       const exitFullscreen = shortcut.command === "exit-fullscreen";
       const toggleFullscreen = shortcut.command === "fullscreen";
@@ -587,7 +580,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canUsePlaybackKeys, playerFullscreen, isLive, playerCmd]);
+  }, [canUsePlaybackKeys, playerFullscreen, isLive, watching, playerCmd]);
 
   const startScan = useCallback(
     async (sourceId?: string) => {
@@ -688,7 +681,8 @@ export default function App() {
 
   const changeNav = (next: NavKey) => {
     watchReturn.current = null;
-    stopPlayback();
+    if (watch) setWatchOpen(false);
+    else stopPlayback();
     ++detailRequest.current;
     subpageReturn.current = null;
     detailReturn.current = null;
@@ -712,6 +706,11 @@ export default function App() {
   const openSettings = (section: SettingsSection) => {
     changeNav('settings');
     setSettingsSection(section);
+  };
+
+  const openVodSettings = async () => {
+    if (watchPlayer?.fullscreen && !await playerCmd('exit-fullscreen')) return;
+    openSettings('vod-sources');
   };
 
   useEffect(() => {
@@ -747,18 +746,21 @@ export default function App() {
       </aside>
 
       <main className="main">
-        {watch ? <WatchPage selection={watch} player={watchPlayer} opening={busy === watch.item.id}
-          online={sourceKinds.get(watch.item.sourceId) === 'online'}
+        {watching && watch ? <WatchPage selection={watch} player={watchPlayer} opening={busy === watch.item.id} episodeSort={episodeSort}
+          online={Boolean(onlineWatch)} onOpenSettings={onlineWatch ? () => void openVodSettings() : undefined}
           error={playError?.item.id === watch.item.id ? playError.message : null}
-          onBack={closeWatch} onPlay={(item, restart) => void play(item, watch.series, restart)} onCommand={playerCmd} /> : null}
+          onBack={leaveWatch} onStop={() => { stopPlayback(); leaveWatch(); }}
+          onPlay={(item, restart) => void play(item, watch.series, restart)} onCommand={playerCmd} /> : null}
 
-        {isLive ? <LivePage desktop={!isBrowserPreview} videoRef={liveVideo} player={livePlayer} playerCmd={playerCmd} onStart={startLive} onStop={stopPlayback} /> : null}
-        <header className="topbar" hidden={watching || isLive}>
+        <header className="topbar" hidden={watching || (isLive && !backgroundWatch)}>
           <div className="topbar__title">
             <Icon name={nav === 'settings' ? 'settings' : NAV[nav].icon} />
             <span key={nav} className="topbar__name">{navLabel}</span>
           </div>
-          <div className="topbar__spacer" />
+          <div className="topbar__spacer">
+            {backgroundWatch ? <BackgroundPlayback selection={backgroundWatch} player={watchPlayer}
+              onContinue={continueWatch} onClose={stopPlayback} /> : null}
+          </div>
           {catalogTools ? <>
             <label className="catalog-search">
               <Icon name="search" />
@@ -779,6 +781,8 @@ export default function App() {
             </select>
           </> : null}
         </header>
+        {isLive && !watching ? <LivePage desktop={!isBrowserPreview} videoRef={liveVideo} player={livePlayer}
+          playerCmd={playerCmd} onStart={startLive} onStop={stopPlayback} /> : null}
 
         {!watching && !isLive && scan && scanning ? (
           <div className="scanbar" role="status">
@@ -811,6 +815,10 @@ export default function App() {
         {nav === 'settings' ? (
           <SettingsPanel settings={settings} onSave={updateSettings}
             section={settingsSection} onSection={setSettingsSection}
+            vodSourceSettings={<VodSourceSettings key={onlineItem?.id} item={onlineItem}
+              episode={onlineItem?.episode != null ? episodeDisplayLabel(onlineItem) : null}
+              player={onlineWatch ? watchPlayer : null}
+              onContinue={onlineWatch && backgroundWatch ? continueWatch : undefined} />}
             profileSettings={<ProfileSettings profile={profile} onSave={async (draft) => {
               setProfile(await call<UserProfile>(IPC.profileUpdate, { profile: draft }));
             }} />}
@@ -843,9 +851,10 @@ export default function App() {
         ) : detail ? (
           <SeriesDetail
             data={detail}
+            episodeSort={episodeSort}
             favoriteAction={favoriteButton('series:' + detail.summary.key, detail.summary.title)}
             origins={mediaOrigins(detail.summary, sourceKinds)}
-            onBack={() => { stopPlayback(); setDetail(null); setPlayError(null); }}
+            onBack={() => { if (!watch) stopPlayback(); setDetail(null); setPlayError(null); }}
             onPlay={(item) => void play(item, detail)}
             onEdit={() => openSubpage({ kind: 'genre', target: { workKey: `series:${detail.summary.key}`, title: detail.summary.title, genres: detail.summary.genres } })}
             busy={busy}
@@ -894,13 +903,7 @@ export default function App() {
         ) : (
           <LibraryView key={nav} home={nav === 'all'} video={isCatalog} label={navLabel} entries={entries} sourceKinds={sourceKinds}
             favoriteButton={favoriteButton}
-            online={isOnline ? { category: onlineCategory, select: (category) => {
-              if (category === onlineCategory) return;
-              setOnlineCategory(category);
-              setPage(0);
-              setEntries([]);
-              setLoading(true);
-            } } : undefined}
+            online={isOnline}
             sourceCount={isOnline ? sources.filter((source) => source.kind === 'online' && source.enabled).length : sources.length}
             total={total} loading={loading} error={libraryError} search={search} genre={genre} page={page} busy={busy}
             onlineSearch={!isBrowserPreview && isCatalog && search.trim() ? <OnlineSearchResults key={search.trim()}
@@ -914,7 +917,7 @@ export default function App() {
           </div>
           {subpage?.kind === 'movie' ? <MovieDetail item={subpage.item} origins={mediaOrigins(subpage.item, sourceKinds)}
             favoriteAction={favoriteButton(subpage.item.workKey, subpage.item.title)} busy={busy === subpage.item.id}
-            onBack={() => { stopPlayback(); setSubpage(null); }} onPlay={() => void play(subpage.item)}
+            onBack={() => { if (!watch) stopPlayback(); setSubpage(null); }} onPlay={() => void play(subpage.item)}
             error={playError?.item.id === subpage.item.id ? playError.message : null} /> : null}
           {subpage?.kind === 'genre' ? <GenrePage target={subpage.target} onClose={() => setSubpage(null)} onSave={async (genres) => {
             await call(IPC.libraryGenresUpdate, { workKey: subpage.target.workKey, genres });
@@ -946,22 +949,51 @@ export default function App() {
             onImported={(result) => handleOnlineImport(subpage, result)} /> : null}
         </div>
 
-        {!watching && !isLive && player && player.status !== 'idle' ?
+        {!watch && !isLive && player && player.status !== 'idle' ?
           <PlayerControls player={player} playerCmd={playerCmd} onStop={stopPlayback} /> : null}
       </main>
     </div>
   );
 }
 
-function WatchPage({ selection, player, opening, online, error, onBack, onPlay, onCommand }: {
+function BackgroundPlayback({ selection, player, onContinue, onClose }: {
   selection: WatchSelection;
+  player: PlayerState | null;
+  onContinue: () => void;
+  onClose: () => void;
+}) {
+  const { item, series } = selection;
+  const title = series?.summary.title ?? item.seriesTitle ?? item.title;
+  const status = player?.vodSwitch?.phase === 'switching' ? '正在切换片源'
+    : player?.status === 'playing' && player.pausedForCache ? '正在缓冲' : PLAYER_STATUS[player?.status ?? 'loading'];
+  return <section className="topbar-playback" aria-label="后台播放">
+    <div className="topbar-playback__program">
+      <strong title={title}>{title}</strong>
+      <span>{status}{item.episode !== null ? ' · ' + episodeDisplayLabel(item) : ''}</span>
+    </div>
+    <div className="topbar-playback__actions">
+      <button type="button" className="btn btn--ghost btn--sm" onClick={onContinue}>
+        <Icon name="play" /> 继续观看
+      </button>
+      <button type="button" className="btn btn--ghost btn--sm" onClick={onClose}>
+        <Icon name="close" /> 关闭播放
+      </button>
+    </div>
+  </section>;
+}
+
+function WatchPage({ selection, player, opening, online, error, onBack, onStop, onPlay, onCommand, onOpenSettings, episodeSort }: {
+  selection: WatchSelection;
+  episodeSort: EpisodeSort;
   online: boolean;
   player: PlayerState | null;
   opening: boolean;
   error: string | null;
   onBack: () => void;
+  onStop: () => void;
   onPlay: (item: MediaItem, restart?: boolean) => void;
   onCommand: PlayerCommand;
+  onOpenSettings?: () => void;
 }) {
   const { item, series } = selection;
   const title = series?.summary.title ?? item.seriesTitle ?? item.title;
@@ -972,7 +1004,8 @@ function WatchPage({ selection, player, opening, online, error, onBack, onPlay, 
   const next = currentIndex >= 0 ? orderedEpisodes[currentIndex + 1] : undefined;
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
-  const playbackError = error ?? (!opening && player?.status === "error" ? player.error ?? "播放失败" : null);
+  const playbackError = error ?? (!opening && player?.status === 'error' && player.vodSwitch?.phase !== 'switching'
+    ? player.error ?? '播放失败' : null);
   return (
     <section className="watch-page" aria-labelledby="watch-title">
       <header className="watch-header">
@@ -992,12 +1025,14 @@ function WatchPage({ selection, player, opening, online, error, onBack, onPlay, 
       <div className={series ? "watch-layout watch-layout--series" : "watch-layout"}>
         <div className="watch-screen">
           <InlineVideo player={player} opening={opening} error={playbackError} onRetry={() => onPlay(item)} />
-          {player && !playbackError ? <PlayerControls key={item.id} player={player} playerCmd={onCommand} onStop={onBack}
-            media={{ title, episode }} online={online} onRestart={player.status === 'ended' ? () => onPlay(item, true) : undefined}
+          {player && (!playbackError || (online && player.vodSourceId)) ?
+            <PlayerControls key={item.id} player={player} playerCmd={onCommand} onStop={onStop}
+            media={{ title, episode }} onOpenSettings={onOpenSettings} onRestart={player.status === 'ended' ? () => onPlay(item, true) : undefined}
             previous={previous ? { title: episodeDisplayLabel(previous), play: () => onPlay(previous) } : undefined}
             next={next ? { title: episodeDisplayLabel(next), play: () => onPlay(next) } : undefined} /> : null}
         </div>
-        {series ? <WatchEpisodes key={series.summary.key + ':' + (item.season ?? 1)} series={series} activeItem={item} busy={opening ? item.id : null} onPlay={onPlay} /> : null}
+        {series ? <WatchEpisodes key={series.summary.key + ':' + (item.season ?? 1)} series={series}
+          activeItem={item} busy={opening ? item.id : null} onPlay={onPlay} episodeSort={episodeSort} /> : null}
       </div>
     </section>
   );
@@ -1024,7 +1059,7 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
   onRetry, onGenre, onClear, onPage, onOpenSeries, onOpenMovie, onOpenItem, onEdit, onAddSource, onSources }: {
   home: boolean;
   video: boolean;
-  online?: { category: OnlineCatalogCategory; select: (category: OnlineCatalogCategory) => void };
+  online: boolean;
   onlineSearch?: ReactNode;
   label: string;
   entries: CatalogEntry[];
@@ -1052,7 +1087,7 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
 }) {
   const results = useRef<HTMLDivElement>(null);
   const popular: Genre[] = ['剧情', '古装', '悬疑', '喜剧', '爱情', '科幻', '动画'];
-  const filtered = Boolean(search.trim() || genre);
+  const filtered = Boolean(search.trim() || (!online && genre));
   const showHero = home && !filtered && page === 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const goToPage = (value: number) => {
@@ -1093,18 +1128,12 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
 
       {onlineSearch}
       <div className="catalog-results" ref={results} tabIndex={-1} aria-busy={loading}>
-        {online ? <nav className="online-catalog-nav" aria-label="在线片源分类">
-          {(Object.keys(ONLINE_CATALOG_LABELS) as OnlineCatalogCategory[]).map((category) => (
-            <button key={category} className="filter-chip" aria-pressed={online.category === category}
-              onClick={() => online.select(category)}>{ONLINE_CATALOG_LABELS[category]}</button>
-          ))}
-        </nav> : null}
         <div className="catalog-heading">
           {showHero ? <h2>全部作品</h2> : onlineSearch ? <h2>影库结果</h2> : null}
           <span>{loading ? '正在加载…' : `${total.toLocaleString('zh-CN')} ${video ? '部作品' : '项'}`}</span>
           {filtered ? <button className="btn btn--ghost btn--sm" onClick={onClear}>清除筛选</button> : null}
         </div>
-        {video && (total > 0 || filtered) ? <div className="catalog-filters" role="group" aria-label="题材筛选">
+        {video && !online && (total > 0 || filtered) ? <div className="catalog-filters" role="group" aria-label="题材筛选">
           <div className="catalog-filters__quick">
             <button className="filter-chip" aria-pressed={genre === ''} onClick={() => onGenre('')}>全部题材</button>
             {popular.map((value) => <button key={value} className="filter-chip" aria-pressed={genre === value} onClick={() => onGenre(value)}>{value}</button>)}
@@ -1121,8 +1150,8 @@ function LibraryView({ home, video, online, onlineSearch, label, entries, source
           : loading && !entries.length ? <LoadingCards portrait={video} />
           : !entries.length ? <Empty icon={filtered ? 'search' : 'movie'}
             title={filtered ? (onlineSearch ? '影库中没有匹配的作品' : '没有匹配的作品') : online ? '这里还没有在线作品' : '这里还没有媒体'}
-            text={filtered ? '试试其他关键词或题材。' : online
-              ? (sourceCount ? '可切换分类，也可在存储源中查看扫描进度。' : '在桌面版「设置 → 存储源」添加并扫描在线片源后，即可浏览。')
+            text={filtered ? (online ? '试试其他关键词。' : '试试其他关键词或题材。') : online
+              ? (sourceCount ? '可在存储源中查看扫描进度。' : '在桌面版「设置 → 存储源」添加并扫描在线片源后，即可浏览。')
               : '扫描存储源后，符合条件的媒体会自动出现在这里。'}
             action={showHero || filtered || online ? undefined :
               <button className="btn btn--ghost" onClick={sourceCount ? onSources : onAddSource}>
@@ -1264,6 +1293,7 @@ function MovieDetail({ item, origins, favoriteAction, busy, onBack, onPlay, erro
 
 function SeriesDetail({
   data,
+  episodeSort,
   origins,
   favoriteAction,
   onBack,
@@ -1272,6 +1302,7 @@ function SeriesDetail({
   busy,
 }: {
   data: SeriesPageData;
+  episodeSort: EpisodeSort;
   favoriteAction: ReactNode;
   origins: ReturnType<typeof mediaOrigins>;
   onBack: () => void;
@@ -1322,7 +1353,8 @@ function SeriesDetail({
           </div>
         </div>
       </div>
-      <EpisodePicker seasons={seasons} selectedSeason={selectedSeason} onSelectSeason={setSelectedSeason} busy={busy} onPlay={onPlay} />
+      <EpisodePicker seasons={seasons} selectedSeason={selectedSeason} onSelectSeason={setSelectedSeason}
+        busy={busy} onPlay={onPlay} episodeSort={episodeSort} />
     </section>
   );
 }
@@ -1338,47 +1370,59 @@ function groupSeasons(items: MediaItem[]): Array<[number, MediaItem[]]> {
   return [...groups.entries()].sort(([a], [b]) => a - b);
 }
 
-function WatchEpisodes({ series, activeItem, busy, onPlay }: {
+function WatchEpisodes({ series, activeItem, busy, onPlay, episodeSort }: {
   series: SeriesData;
   activeItem: MediaItem;
+  episodeSort: EpisodeSort;
   busy: string | null;
   onPlay: (item: MediaItem) => void;
 }) {
   const seasons = useMemo(() => groupSeasons(series.items), [series.items]);
   const [selectedSeason, setSelectedSeason] = useState(activeItem.season ?? 1);
-  const episodes = useRef<HTMLDivElement>(null);
-  const selectSeason = (season: number) => {
-    setSelectedSeason(season);
-    episodes.current?.scrollTo({ top: 0, behavior: 'instant' });
-  };
   return <aside className="watch-episodes" aria-label="剧集列表">
-    <EpisodePicker seasons={seasons} selectedSeason={selectedSeason} onSelectSeason={selectSeason}
-      activeId={activeItem.id} busy={busy} onPlay={onPlay} episodesRef={episodes} />
+    <EpisodePicker seasons={seasons} selectedSeason={selectedSeason} onSelectSeason={setSelectedSeason}
+      activeId={activeItem.id} busy={busy} onPlay={onPlay} episodeSort={episodeSort} />
   </aside>;
 }
 
-function EpisodePicker({ seasons, selectedSeason, onSelectSeason, activeId, busy, onPlay, episodesRef }: {
+function EpisodePicker({ seasons, selectedSeason, onSelectSeason, activeId, busy, onPlay, episodeSort }: {
   seasons: Array<[number, MediaItem[]]>;
   selectedSeason: number;
   onSelectSeason: (season: number) => void;
   activeId?: string;
   busy: string | null;
   onPlay: (item: MediaItem) => void;
-  episodesRef?: React.Ref<HTMLDivElement>;
+  episodeSort: EpisodeSort;
 }) {
-  const episodes = seasons.find(([season]) => season === selectedSeason)?.[1] ?? [];
+  const { order, onChange } = episodeSort;
+  const episodes = useMemo(() => {
+    const items = seasons.find(([season]) => season === selectedSeason)?.[1] ?? [];
+    const direction = order === 'asc' ? 1 : -1;
+    return [...items].sort((a, b) => {
+      if (a.episode === null || b.episode === null) return Number(a.episode === null) - Number(b.episode === null);
+      return direction * (a.episode - b.episode || (a.episodeEnd ?? a.episode) - (b.episodeEnd ?? b.episode));
+    });
+  }, [seasons, selectedSeason, order]);
   return <section className="season">
     <h2 className="season__title">选集</h2>
-    <div className="season-tabs" role="group" aria-label="选择季度">
-      {seasons.map(([season, list]) => <button key={season} className="filter-chip" aria-pressed={season === selectedSeason}
-        onClick={() => onSelectSeason(season)}>{season === 0 ? "特别篇" : "第 " + season + " 季"} <span>{list.length} 集</span></button>)}
+    <div className="season__controls">
+      <div className="season-tabs" role="group" aria-label="选择季度">
+        {seasons.map(([season, list]) => <button key={season} className="filter-chip" aria-pressed={season === selectedSeason}
+          onClick={() => onSelectSeason(season)}>{season === 0 ? "特别篇" : "第 " + season + " 季"} <span>{list.length} 集</span></button>)}
+      </div>
+      {episodes.length > 1 ? <div className="season__order" role="group" aria-label="集数排序">
+        <button type="button" className="filter-chip" aria-pressed={order === 'asc'} onClick={() => onChange('asc')}>正序</button>
+        <button type="button" className="filter-chip" aria-pressed={order === 'desc'} onClick={() => onChange('desc')}>倒序</button>
+      </div> : null}
     </div>
-    <div className="episodes" ref={episodesRef} key={selectedSeason}>
+    <div className="episodes" key={selectedSeason + ':' + order}>
       {episodes.map((item) => <button key={item.id} className="episode" onClick={() => onPlay(item)}
         disabled={busy === item.id} aria-current={activeId === item.id ? "true" : undefined}>
         <span className="episode__play"><Icon name="play" /></span>
         <span className="episode__name">{episodeName(item)}</span>
-        <span className="episode__tag">{busy === item.id ? "正在打开…" : [item.resolution, item.quality].filter(Boolean).join(" · ")}</span>
+        <span className="episode__tag">{busy === item.id ? "正在打开…" : [
+          item.verifiedOnlineResolution ? '已核验原生 ' + item.verifiedOnlineResolution : item.resolution, item.quality,
+        ].filter(Boolean).join(" · ")}</span>
       </button>)}
     </div>
   </section>;
@@ -1569,6 +1613,7 @@ function SettingsPanel({
   profileSettings,
   menuSettings,
   sourceSettings,
+  vodSourceSettings,
 }: {
   settings: AppSettings | null;
   onSave: (patch: Partial<AppSettings>) => Promise<void>;
@@ -1577,6 +1622,7 @@ function SettingsPanel({
   profileSettings: ReactNode;
   menuSettings: ReactNode;
   sourceSettings: ReactNode;
+  vodSourceSettings: ReactNode;
 }) {
   const [mpvPath, setMpvPath] = useState(settings?.mpvPath ?? '');
   const [hwdec, setHwdec] = useState(settings?.hardwareDecode ?? true);
@@ -1664,7 +1710,7 @@ function SettingsPanel({
       <PageHeading title="设置" icon="settings" />
       <div className="settings-workspace">
       <nav className="settings-nav" aria-label="设置分类">
-        {SETTINGS_SECTIONS.filter(({ id }) => !isBrowserPreview || (id !== 'tmdb' && id !== 'mobile')).map(({ id, label, icon }) => (
+        {SETTINGS_SECTIONS.filter(({ id }) => !isBrowserPreview || (id !== 'tmdb' && id !== 'mobile' && id !== 'vod-sources')).map(({ id, label, icon }) => (
           <button key={id} type="button" aria-pressed={section === id} onClick={() => onSection(id)}>
             <Icon name={icon} /> {label}
           </button>
@@ -1675,6 +1721,7 @@ function SettingsPanel({
       {section === 'profile' ? profileSettings : null}
       {section === 'system' ? menuSettings : null}
       {section === 'sources' ? sourceSettings : null}
+      {!isBrowserPreview && section === 'vod-sources' ? vodSourceSettings : null}
       <section className="surface settings-section" id="playback-settings" hidden={section !== 'playback'}>
       <header className="section-heading"><h2>播放设置</h2></header>
       <fieldset className="settings-fields" disabled={!settings || saving}>

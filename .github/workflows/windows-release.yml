@@ -1,10 +1,10 @@
-name: Windows Release
+name: Windows Package Build
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build and publish
+        description: Existing version tag to build
         required: true
         type: string
 
@@ -12,7 +12,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release-${{ inputs.tag || github.ref_name }}
@@ -47,37 +47,19 @@ jobs:
           if ("v$version" -cne $env:RELEASE_TAG) {
             throw 'The tag must match the package version.'
           }
-      - name: Build and test
-        run: npm run update -- --package-only
-      - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Typecheck and test
         run: |
-          $tag = $env:RELEASE_TAG
-          $version = $tag.Substring(1)
-          $product = node -p "require('./package.json').productName"
-          $directory = "release/$tag"
-          $assets = @("$directory/$product-$version-x64.exe", "$directory/$product-$version-portable.exe")
-          foreach ($optional in @("$directory/$product-$version-x64.exe.blockmap", "$directory/latest.yml")) {
-            if (Test-Path -LiteralPath $optional -PathType Leaf) { $assets += $optional }
-          }
-          $existing = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,assets 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --latest
-            exit $LASTEXITCODE
-          }
-          $release = $existing | ConvertFrom-Json
-          if ($release.isDraft) {
-            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
-            exit $LASTEXITCODE
-          }
-          $publishedNames = @($release.assets | ForEach-Object { $_.name })
-          foreach ($asset in $assets) {
-            if ([IO.Path]::GetFileName($asset) -notin $publishedNames) {
-              throw "The published release is missing $asset."
-            }
-          }
-          Write-Output "$tag is already published with all expected assets."
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+      - name: Build Windows packages
+        run: npm run pack -- --publish=never
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Windows-${{ env.RELEASE_TAG }}
+          path: |
+            release/${{ env.RELEASE_TAG }}/*.exe
+            release/${{ env.RELEASE_TAG }}/*.blockmap
+            release/${{ env.RELEASE_TAG }}/latest.yml
+          if-no-files-found: error
+          compression-level: 0

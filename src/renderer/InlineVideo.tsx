@@ -48,7 +48,8 @@ export function InlineVideo({ player, opening, error, onRetry }: {
           <p role="alert">{error}</p>
           <button className="btn btn--ghost" onClick={onRetry}>重试播放</button>
         </div> : ready ? null : <div className="inline-player__message" role="status" data-ended={player?.status === 'ended' && !opening}>
-          {player?.status === 'ended' && !opening ? '播放已结束' : '正在打开视频…'}
+          {player?.vodSwitch?.phase === 'switching' ? '正在切换片源…'
+            : player?.status === 'ended' && !opening ? '播放已结束' : '正在打开视频…'}
         </div>}
       </div>
     </section>

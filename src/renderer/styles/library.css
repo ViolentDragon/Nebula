@@ -46,15 +46,6 @@
 .library-hero__stats dt { color: var(--muted); font-size: 12px; }
 
 .catalog-results { scroll-margin-top: 14px; }
-.online-catalog-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-block: 0 18px;
-  padding-block-end: 12px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.online-catalog-nav .filter-chip { min-height: 44px; min-width: 62px; }
 .catalog-heading { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin: 0 0 10px; }
 .library-hero + .catalog-results { margin-top: 27px; }
 .catalog-vod { display: grid; gap: 8px; margin-bottom: 20px; }
@@ -266,7 +257,8 @@
 .detail__progress { color: var(--muted); font-size: 12px; }
 .season { min-width: 0; }
 .detail > .season { padding: 15px 0 0; border-top: 1px solid var(--line); }
-.season-tabs { margin: 11px 0; }
+.season__controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 11px 0; }
+.season__order { display: flex; gap: 6px; }
 .season-tabs span { color: var(--muted); font-size: 11px; }
 .episodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr)); gap: 8px; }
 .episode {

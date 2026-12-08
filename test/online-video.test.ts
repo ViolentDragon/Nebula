@@ -260,6 +260,39 @@ test('播放换源只返回同一版本的同一集，并保留内置片源的�
   ]);
 });
 
+test('换源按基础片名查找点播商，并排除剧场版、单季版和集数不足的结果', async () => {
+  const title = '测试星空';
+  const itemPath = 'https://media.example.com/original-253.mp4';
+  const record = (vod_id: number, vod_name: string, episodes: string) => ({
+    vod_id, vod_name, type_name: '动漫', vod_year: '2020', vod_play_url: episodes,
+  });
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'jyzyapi.com') {
+      assert.equal(url.searchParams.get('ids'), '13');
+      return Response.json({ list: [record(13, title + '3D动漫版', '第253集$' + itemPath)] });
+    }
+    assert.equal(url.searchParams.get('wd'), title);
+    if (url.hostname === 'caiji.moduapi.cc') return Response.json({ list: [
+      record(25, title, '第253集$https://media.example.com/modu-253.mp4'),
+      record(26, title + '剧场版', '正片$https://media.example.com/movie.mp4'),
+    ] });
+    if (url.hostname === 'www.hongniuzy2.com') return Response.json({ list: [
+      record(39, title, '第253集$https://media.example.com/hongniu-253.mp4'),
+      record(40, title + '第二季', '第253集$https://media.example.com/other-season.mp4'),
+    ] });
+    return Response.json({ list: [record(54, title, '第26集$https://media.example.com/episode-26.mp4')] });
+  };
+  const routes = await findVodPlaybackRoutes({
+    path: itemPath, title: title + '3D动漫版', seriesTitle: title + '3D动漫版', section: 'anime',
+    year: 2020, season: 1, episode: 253, episodeEnd: null,
+  }, { source: 'jinying', id: '13' }, fetcher);
+  assert.deepEqual(routes.map(({ name, paths, confirmedEdition }) => ({ name, paths, confirmedEdition })), [
+    { name: '魔都动漫', paths: ['https://media.example.com/modu-253.mp4'], confirmedEdition: true },
+    { name: '红牛', paths: ['https://media.example.com/hongniu-253.mp4'], confirmedEdition: true },
+  ]);
+});
+
 test('后台高清查找跳过版本未确认和实际低清的线路，选取验证成功的原生高清', async () => {
   const original = { width: 854, height: 480 };
   const paths = ['wrong', 'low', 'hd', 'uhd'].map((name) => 'https://video.example.com/' + name + '.mp4');

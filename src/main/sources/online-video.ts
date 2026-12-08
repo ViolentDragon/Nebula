@@ -317,9 +317,13 @@ export interface VodRouteCandidate extends VodPlaybackSource {
   confirmedEdition?: boolean;
 }
 
-interface VerifiedVodStream {
+export interface VerifiedVodStream {
   media: ResolvedMedia;
   dimensions: VideoDimensions;
+}
+
+export interface VerifiedVodUpgrade extends VerifiedVodStream {
+  route: VodRouteCandidate;
 }
 
 export async function findNativeVodUpgrade(
@@ -327,9 +331,9 @@ export async function findNativeVodUpgrade(
   provider: Pick<OnlineVideoProvider, 'resolveHdRoute'>,
   original: VideoDimensions,
   signal: AbortSignal,
-): Promise<(VerifiedVodStream & { route: VodRouteCandidate }) | null> {
+): Promise<VerifiedVodUpgrade | null> {
   const candidates = routes.filter((route) => route.confirmedEdition);
-  let best: (VerifiedVodStream & { route: VodRouteCandidate }) | null = null;
+  let best: VerifiedVodUpgrade | null = null;
   for (let index = 0; index < candidates.length && !signal.aborted; index += 2) {
     const batch = await Promise.all(candidates.slice(index, index + 2).map(async (route) => {
       const stream = await provider.resolveHdRoute(route.paths, original, signal);
@@ -353,13 +357,26 @@ function recordYear(record: VodRecord | undefined): number | null {
   return /^(?:18|19|20|21)\d{2}$/.test(value) ? Number(value) : null;
 }
 
+type VodRouteItem = Pick<MediaItem, 'path' | 'title' | 'seriesTitle' | 'section' | 'year' | 'season' | 'episode' | 'episodeEnd'>;
+
 export async function findVodPlaybackRoutes(
-  item: Pick<MediaItem, 'path' | 'title' | 'seriesTitle' | 'section' | 'year' | 'season' | 'episode' | 'episodeEnd'>,
+  item: VodRouteItem,
   reference: VodReference | undefined,
   fetcher: typeof fetch = fetch,
   signal = AbortSignal.timeout(6500),
 ): Promise<VodRouteCandidate[]> {
-  const keyword = item.seriesTitle ?? item.title;
+  const lookup = await loadVodRouteLookup(item.seriesTitle ?? item.title, reference, fetcher, signal);
+  return lookup(item);
+}
+
+export async function loadVodRouteLookup(
+  keyword: string,
+  reference: VodReference | undefined,
+  fetcher: typeof fetch = fetch,
+  signal = AbortSignal.timeout(6500),
+): Promise<(item: VodRouteItem) => VodRouteCandidate[]> {
+  const animeEditionSuffix = /\s*3D(?:动漫|動畫|动画)版$/i;
+  const baseKeyword = keyword.replace(animeEditionSuffix, '').trim() || keyword;
   const directories = await Promise.all(Array.from(VOD_APIS, async ([source, api]) => {
     let records: VodRecord[] = [];
     if (reference?.source === source) {
@@ -367,17 +384,34 @@ export async function findVodPlaybackRoutes(
       records = await readVodCatalog(vodApiUrl(source, { id: reference.id }), { signal: detailSignal }, fetcher).catch(() => []);
     }
     if (!records.some((record) => vodId(record.vod_id) === reference?.id) && !signal.aborted) {
-      records = await readVodCatalog(vodApiUrl(source, { keyword }), { signal }, fetcher).catch(() => []);
+      records = await readVodCatalog(vodApiUrl(source, { keyword: baseKeyword }), { signal }, fetcher).catch(() => []);
     }
     return { source, name: api.name, records };
   }));
   const original = directories.find(({ source }) => source === reference?.source)?.records.find((record) => vodId(record.vod_id) === reference?.id);
   const originalTitle = vodText(original?.vod_name, 200) || keyword;
-  const year = recordYear(original) ?? item.year;
-  const section = original ? vodSection(original, reference!.source, item.episode === null ? 1 : 2) : item.section;
-  const usedPaths = new Set([item.path]);
+  const catalogues = new Map<VodRecord, RemoteEntry[]>();
+  return (item) => {
+    const year = recordYear(original) ?? item.year;
+    const section = original ? vodSection(original, reference!.source, item.episode === null ? 1 : 2) : item.section;
+    const normalizeTitle = (title: string) => vodSearchKey(section === 'anime'
+      ? title.replace(animeEditionSuffix, '') : title);
+    const titleKey = normalizeTitle(originalTitle);
+    const yearVotes = new Map<number, Set<string>>();
+    if (!year) for (const directory of directories) {
+      for (const record of directory.records) {
+        const released = recordYear(record);
+        if (!released || normalizeTitle(vodText(record.vod_name, 200)) !== titleKey) continue;
+        const providers = yearVotes.get(released) ?? new Set<string>();
+        providers.add(directory.source);
+        yearVotes.set(released, providers);
+      }
+    }
+    const inferred = [...yearVotes.entries()][0];
+    const confirmedYear = year ?? (yearVotes.size === 1 && inferred && inferred[1].size >= 2 ? inferred[0] : null);
+    const usedPaths = new Set([item.path]);
 
-  return directories.flatMap(({ source, name, records }) => {
+    return directories.flatMap(({ source, name, records }) => {
     const sameSource = source === reference?.source;
     const matching = records.filter((record) => {
       const id = vodId(record.vod_id);
@@ -385,11 +419,15 @@ export async function findVodPlaybackRoutes(
       if (sameSource) return id === reference.id;
       const matchYear = recordYear(record);
       const title = vodText(record.vod_name, 200);
-      return vodSearchKey(title) === vodSearchKey(originalTitle) && (!year || !matchYear || matchYear === year);
+      return normalizeTitle(title) === titleKey && (!confirmedYear || !matchYear || matchYear === confirmedYear);
     });
     const matches = matching.flatMap((record) => {
       const id = vodId(record.vod_id)!;
-      const entries = catalogEntries([record], { source, id });
+      let entries = catalogues.get(record);
+      if (!entries) {
+        entries = catalogEntries([record], { source, id });
+        catalogues.set(record, entries);
+      }
       const entry = entries.find((entry) => {
         if (sameSource && (entry.path === item.path || entry.onlineVideo?.alternatives?.includes(item.path))) return true;
         if (entry.onlineVideo?.section !== section) return false;
@@ -398,7 +436,7 @@ export async function findVodPlaybackRoutes(
           (item.episode === null || ((parsed.season ?? 1) === (item.season ?? 1) &&
             (parsed.episodeEnd ?? parsed.episode) === (item.episodeEnd ?? item.episode)));
       });
-      return entry ? [{ id, entry, exactYear: year !== null && recordYear(record) === year }] : [];
+      return entry ? [{ id, entry, exactYear: confirmedYear !== null && recordYear(record) === confirmedYear }] : [];
     });
     const editions = matches.some(({ exactYear }) => exactYear) ? matches.filter(({ exactYear }) => exactYear) : matches;
     if (editions.length !== 1) return [];
@@ -412,7 +450,8 @@ export async function findVodPlaybackRoutes(
       id: source + ':' + id, name: sameSource ? name + ' · 备用线路' : name, paths,
       confirmedEdition: sameSource || exactYear,
     }] : [];
-  });
+    });
+  };
 }
 
 export class OnlineVideoProvider implements StorageProvider {
@@ -540,6 +579,15 @@ export class OnlineVideoProvider implements StorageProvider {
   async resolvePlayableRoute(paths: readonly string[], signal: AbortSignal): Promise<ResolvedMedia | null> {
     for await (const media of this.routeCandidates(paths, signal)) {
       if (!this.inspectStream || await this.inspectStream(media, signal)) return media;
+    }
+    return null;
+  }
+
+  async inspectOriginalRoute(path: string, signal: AbortSignal): Promise<VerifiedVodStream | null> {
+    if (!this.inspectStream) return null;
+    for await (const media of this.routeCandidates([path], signal)) {
+      const dimensions = await this.inspectStream(media, signal);
+      if (dimensions) return { media, dimensions };
     }
     return null;
   }

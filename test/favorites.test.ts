@@ -71,10 +71,12 @@ test('收藏分组和新分集跨重启保存，替换清晰度及合并文件�
     repo = createRepository(dbPath);
     favorites = createFavorites(repo);
     assert.deepEqual(favorites.list().groups, [{ id: group, name: '正在追' }]);
+    const selected = favorites.select(series.workKey);
+    assert.ok(selected?.kind === 'series');
     assert.deepEqual(favorites.list().entries.find((entry) => entry.workKey === series.workKey), {
       workKey: series.workKey, title: '峡谷之城', groupId: group, unread: 2, updatedAt: 1234,
+      artwork: { id: selected.summary.artworkId, poster: selected.summary.poster, posterItemId: selected.summary.posterItemId },
     });
-    assert.equal(favorites.select(series.workKey)?.kind, 'series');
     assert.deepEqual(favorites.recordUpdates('primary'), []);
     favorites.apply({ type: 'read', workKey: series.workKey });
     favorites.apply({ type: 'group-remove', groupId: group });
@@ -83,6 +85,12 @@ test('收藏分组和新分集跨重启保存，替换清晰度及合并文件�
     assert.equal(favorites.list().entries.find((entry) => entry.workKey === series.workKey)?.unread, 0);
     favorites.apply({ type: 'remove', workKey: movie.workKey });
     assert.equal(favorites.list().entries.length, 1);
+
+    repo.beginScan('primary');
+    repo.beginScan('copy');
+    const [unavailable] = favorites.list().entries;
+    assert.equal(unavailable?.workKey, series.workKey);
+    assert.equal(unavailable?.artwork, undefined);
   } finally {
     repo.close();
     rmSync(root, { recursive: true, force: true });

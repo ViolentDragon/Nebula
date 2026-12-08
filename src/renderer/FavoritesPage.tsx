@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { FavoriteAction, FavoritesState } from '../shared/favorites';
 import { Icon, PageHeading } from './ui';
+import { Poster } from './Poster';
 
 export function FavoriteButton({ title, saved, compact, onToggle }: {
   title: string;
@@ -97,17 +98,24 @@ export function FavoritesPage({ state, filter, pending, onFilter, onApply, onOpe
     {entries.length === 0 ? <p className="favorites-page__empty">
       {!state.entries.length ? '点影片卡片上的收藏图标，即可加入收藏。'
         : filter === 'updates' ? '没有未读的剧集更新。' : '这个分组还没有收藏。'}
-    </p> : <ul className="favorites-page__list surface">
+    </p> : <ul className="catalog-grid favorites-page__grid" data-portrait="true" role="list">
       {entries.map((entry) => (
-        <li key={entry.workKey} className="favorites-page__entry">
-          <button type="button" className="favorites-page__title" data-return-key={'favorite:' + entry.workKey}
+        <li key={entry.workKey} className="catalog-card favorites-card">
+          <button type="button" className="card favorites-card__open" data-return-key={'favorite:' + entry.workKey}
             disabled={pending === entry.workKey} title={entry.title} onClick={() => onOpen(entry.workKey)}>
-            <Icon name="bookmark" /><span>{entry.title}</span>
-            {entry.unread ? <small className="favorites-page__unread">新 {entry.unread} 集</small> : null}
+            <div className="catalog-card__image">
+              <Poster item={{ ...entry.artwork, title: entry.title }} />
+              {entry.unread ? <small className="favorites-card__unread">新 {entry.unread} 集</small> : null}
+              <span className="catalog-card__action" aria-hidden="true"><Icon name="forward" /></span>
+            </div>
+            <div className="card__body">
+              <span className="card__title">{entry.title}</span>
+            </div>
           </button>
-          <div className="favorites-page__actions">
-            {entry.unread ? <button type="button" className="btn btn--ghost btn--sm"
-              disabled={working} onClick={() => void apply({ type: 'read', workKey: entry.workKey })}>标为已读</button> : null}
+          {entry.unread ? <button type="button" className="catalog-card__edit favorites-card__read"
+            disabled={working} aria-label={'将《' + entry.title + '》标为已读'}
+            onClick={() => void apply({ type: 'read', workKey: entry.workKey })}>标为已读</button> : null}
+          <div className="favorites-card__actions">
             <select className="select" value={entry.groupId ?? ''} disabled={working}
               aria-label={'《' + entry.title + '》的分组'}
               onChange={(event) => void apply({ type: 'move', workKey: entry.workKey, groupId: event.target.value || null })}>

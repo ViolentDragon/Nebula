@@ -1,8 +1,7 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { IPC } from '../shared/ipc-contract';
 import { VIDEO_ENHANCEMENT_MODES, type PlayerState } from '../shared/types';
 import { Icon, type IconName } from './ui';
-import { VodSourceSelector } from './VodSourceSelector';
 
 export type PlayerCommand = (command: string, value?: number | string) => Promise<boolean>;
 
@@ -193,9 +192,9 @@ function PlaybackTools({ player, run, id, enabled, live }: {
 }
 
 const speeds = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
-const enhancementLabels = { '1080p': '1080p', auto: '增强 · 自动', '2k': '增强 · 2K', '4k': '增强 · 4K', off: '原画' };
+const enhancementLabels = { '1080p': '输出 · 1080p', auto: '输出 · 自动', '2k': '输出 · 2K', '4k': '输出 · 4K', off: '原画' };
 
-export function PlayerControls({ player, playerCmd, onStop, media, onRestart, previous, next, live = false, online = false }: {
+export function PlayerControls({ player, playerCmd, onStop, media, onRestart, previous, next, live = false, onOpenSettings }: {
   player: PlayerState;
   playerCmd: PlayerCommand;
   onStop: () => void;
@@ -204,49 +203,115 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
   previous?: AdjacentEpisode;
   next?: AdjacentEpisode;
   live?: boolean;
-  online?: boolean;
+  onOpenSettings?: () => void;
 }) {
   const [tools, setTools] = useState(false);
-  const [sourcePanel, setSourcePanel] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [fullscreenControlsVisible, setFullscreenControlsVisible] = useState(false);
   const controls = useRef<HTMLElement>(null);
-  const toolId = useId();
-  const sourceId = useId();
+  const hideTimer = useRef<number | undefined>(undefined);
 
+  useLayoutEffect(() => {
+    const panel = controls.current;
+    if (!window.nebula?.inlineVideo || !player.fullscreen || !fullscreenControlsVisible || !panel) return;
+
+    let lastTop: number | undefined;
+    const update = () => {
+      const top = Math.max(0, panel.getBoundingClientRect().top);
+      if (top === lastTop) return;
+      lastTop = top;
+      void window.nebula.invoke(IPC.playSurfaceOverlay, top).catch(() => undefined);
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(panel);
+    window.addEventListener('resize', update);
+    update();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', update);
+      void window.nebula.invoke(IPC.playSurfaceOverlay, null).catch(() => undefined);
+    };
+  }, [player.fullscreen, fullscreenControlsVisible]);
+  const toolId = useId();
+
+  const scheduleHide = useCallback((delay = 1000) => {
+    if (!player.fullscreen) return;
+    window.clearTimeout(hideTimer.current);
+    const hide = () => {
+      const panel = controls.current;
+      if (panel?.querySelector(':active, select:open')) {
+        hideTimer.current = window.setTimeout(hide, 250);
+        return;
+      }
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && panel?.contains(focused)) focused.blur();
+      setFullscreenControlsVisible(false);
+    };
+    hideTimer.current = window.setTimeout(hide, delay);
+  }, [player.fullscreen]);
+
+  const showControls = (delay: number) => {
+    if (!player.fullscreen) return;
+    setFullscreenControlsVisible(true);
+    scheduleHide(delay);
+  };
+
+  const browseDelay = tools ? 6000 : 2200;
   useEffect(() => {
     if (!player.fullscreen) {
       setFullscreenControlsVisible(false);
       return;
     }
-    return window.nebula.on<number | null>(IPC.evPlaybackPointer, (distance) => {
-      const height = controls.current?.offsetHeight ?? 0;
-      setFullscreenControlsVisible((visible) => distance !== null &&
-        distance <= (visible ? height : Math.min(100, height)));
+    const pointer = window.nebula.on<number | null>(IPC.evPlaybackPointer, (distance) => {
+      const panel = controls.current;
+      if (!panel) return;
+      const visible = panel.dataset.fullscreenControlsVisible === 'true';
+      if (distance !== null && distance <= (visible ? panel.offsetHeight : Math.min(100, panel.offsetHeight))) {
+        setFullscreenControlsVisible(true);
+        scheduleHide(browseDelay);
+      } else {
+        scheduleHide(visible ? 140 : 0);
+      }
     });
-  }, [player.fullscreen]);
+    const nativeCommand = window.nebula.on(IPC.evPlaybackInteraction, () => scheduleHide());
+    return () => { pointer(); nativeCommand(); };
+  }, [player.fullscreen, browseDelay, scheduleHide]);
+
+  useEffect(() => () => window.clearTimeout(hideTimer.current), [player.fullscreen]);
   const active = player.status === 'playing' || player.status === 'paused';
-  const stateLabel = player.status === 'error' ? player.error ?? PLAYER_STATUS.error
+  const vodSwitch = player.vodSwitch;
+  const stateLabel = vodSwitch?.phase === 'switching' ? (vodSwitch.automatic ? '正在自动换源' : '正在切换片源')
+    : player.status === 'error' ? player.error ?? PLAYER_STATUS.error
     : player.pausedForCache ? '正在缓冲' : PLAYER_STATUS[player.status];
   const paused = player.status !== 'playing';
   const enhancement = player.videoEnhancement;
-  const pictureSize = enhancement?.output ?? enhancement?.source;
-  const pictureLabel = enhancement?.output ? (enhancement.engine === 'anime4k' ? 'Anime4K' : '增强') : '原画';
+  const sourceSize = enhancement?.source;
+  const outputSize = enhancement?.output;
+  const repairSource = player.vodSourceId?.startsWith('repair:');
+  const pictureLabel = enhancement?.engine === 'anime4k' ? 'Anime4K 输出' : '缩放输出';
   const run = (command: string, value?: number | string, report = false) => {
     if (report) setFeedback('');
     void playerCmd(command, value).then((handled) => {
       if (!handled && report) setFeedback('当前视频无法执行这项操作。');
-    });
+    }).finally(() => scheduleHide());
   };
   const vodQuality = player.vodQuality;
   const qualityStatus = vodQuality?.phase === 'searching' ? ' · 正在查找高清源' :
-    vodQuality?.phase === 'switching' ? ' · 正在切换高清源' :
     vodQuality?.phase === 'ready' ? ' · 原生 ' + vodQuality.resolution + ' 可切换' :
     vodQuality?.phase === 'upgraded' ? ' · 高清源 ' + vodQuality.name + ' ' + vodQuality.resolution : '';
   const speedOptions = speeds.includes(player.speed) ? speeds : [...speeds, player.speed].sort((a, b) => a - b);
 
   return <section ref={controls} className="player" aria-label="播放控制"
     data-fullscreen-controls-visible={fullscreenControlsVisible}
+    onPointerMove={() => showControls(browseDelay)}
+    onPointerUpCapture={() => scheduleHide()}
+    onClickCapture={() => scheduleHide()}
+    onChangeCapture={() => scheduleHide()}
+    onSubmitCapture={() => scheduleHide()}
+    onKeyUpCapture={() => scheduleHide()}
+    onFocusCapture={(event) => {
+      if (event.target.matches(':focus-visible')) showControls(browseDelay);
+    }}
     data-playing={player.status === 'playing' && !player.pausedForCache}>
     <Timeline player={player} live={live} seek={(position) => run('seek', position)} />
     <div className="deck-console">
@@ -255,7 +320,8 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
         <div className="player__identity">
           <div className="player__title" title={media?.title ?? player.title ?? undefined}>{media?.title ?? player.title ?? '未知'}</div>
           <div className="player__sub">{media?.episode ? media.episode + ' · ' : ''}{stateLabel}
-            {pictureSize ? ' · ' + pictureLabel + ' ' + pictureSize.width + '×' + pictureSize.height : ''}
+            {sourceSize ? (repairSource ? ' · AI 修复文件 ' : ' · 片源 ') + sourceSize.width + '×' + sourceSize.height : ''}
+            {outputSize ? ' · ' + pictureLabel + ' ' + outputSize.width + '×' + outputSize.height : ''}
             {qualityStatus}
           </div>
         </div>
@@ -283,13 +349,10 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
           onChange={(event) => run('video-enhancement', event.currentTarget.value, true)}>
           {VIDEO_ENHANCEMENT_MODES.map((mode) => <option key={mode} value={mode}>{enhancementLabels[mode]}</option>)}
         </select> : null}
-        {online ? <button className="btn btn--ghost btn--sm deck-tools-toggle" type="button"
-          disabled={!active && !sourcePanel} aria-expanded={sourcePanel} aria-controls={sourcePanel ? sourceId : undefined}
-          onClick={() => setSourcePanel((open) => !open)}>
-          <Icon name="link" /> 片源与刮削{vodQuality?.phase === 'ready' ? ' · ' + vodQuality.resolution : ''}
-        </button> : null}
+        {onOpenSettings ? <ControlButton icon="settings" label="设置" onClick={onOpenSettings} /> : null}
         <button className="btn btn--ghost btn--sm deck-tools-toggle" type="button" aria-expanded={tools}
-          aria-controls={tools ? toolId : undefined} onClick={() => setTools((open) => !open)}>
+          aria-controls={tools ? toolId : undefined}
+          onClick={() => { setTools(!tools); scheduleHide(tools ? 1000 : 6000); }}>
           <Icon name="sliders" /> 调校
         </button>
         <ControlButton icon={player.fullscreen ? 'shrink' : 'fullscreen'} label={player.fullscreen ? '退出全屏' : '全屏'}
@@ -298,8 +361,11 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
       </div>
     </div>
     {feedback || enhancement?.error ? <p className="deck-feedback" role="status">{feedback || enhancement?.error}</p> : null}
-    {sourcePanel && player.itemId ? <VodSourceSelector key={player.itemId} id={sourceId} itemId={player.itemId}
-      enabled={active} currentSourceId={player.vodSourceId} quality={vodQuality} /> : null}
+    {vodSwitch ? <p className="deck-source-status" role="status">
+      {vodSwitch.phase === 'switching' ? (vodSwitch.name ? '正在尝试 ' + vodSwitch.name + '…' : '正在查找备用片源…')
+        : vodSwitch.phase === 'exhausted' ? '没有可自动切换的线路，可在「设置 → 片源与刮削」中手动重试。'
+        : (vodSwitch.automatic ? '已自动切换到 ' : '已切换到 ') + vodSwitch.name}
+    </p> : null}
     {tools ? <PlaybackTools player={player} run={run} enabled={active} id={toolId} live={live} /> : null}
   </section>;
 }

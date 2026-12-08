@@ -1,12 +1,12 @@
 import { normalizeLiveUrl } from '../shared/live-streams';
-import { findNativeVodUpgrade, findVodPlaybackRoutes, normalizeOnlineSourceUrl, ONLINE_VIDEO_EXTENSIONS, OnlineVideoProvider, searchVodTitles, vodCatalogUrl, vodSourceName, type VodRouteCandidate } from './sources/online-video';
-import type { VodPlaybackSources, VodQualityProgress, VodReference, VodSelection } from '../shared/vod-search';
+import { findNativeVodUpgrade, findVodPlaybackRoutes, normalizeOnlineSourceUrl, ONLINE_VIDEO_EXTENSIONS, OnlineVideoProvider, searchVodTitles, vodCatalogUrl, vodSourceName, type VodRouteCandidate, type VerifiedVodUpgrade } from './sources/online-video';
+import type { VodPlaybackSources, VodQualityProgress, VodReference, VodSelection, VodSwitchProgress } from '../shared/vod-search';
 import { importOnlineSources } from './sources/online-import';
 import type { OnlineImportRequest } from '../shared/online-sources';
 import type { ResolvedMedia } from './sources/types';
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, Notification, screen, shell } from 'electron';
 import { join, dirname } from 'node:path';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { initLogger, log } from './logger';
 import { IPC, type LocalPathMode, type Rpc } from '../shared/ipc-contract';
@@ -21,6 +21,7 @@ import type {
   Genre,
   MediaItem,
   PlayerState,
+  PlaybackTarget,
   ScanProgress,
   ScanScope,
   ScanSummary,
@@ -49,11 +50,14 @@ import { AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS, VIDEO_EXTS } from './scan/namer'
 import { locateMpv } from './player/locate';
 import { detectExternalPlayers, migrateLegacyCommand, resolveExternalLaunch, splitArgs } from './player/external';
 import { MpvController } from './player/mpv';
+import { VideoRepairQueue } from './player/video-repair-queue';
+import { DEFAULT_AUTOMATIC_VIDEO_REPAIR, repairSourceId, VIDEO_REPAIR_TARGETS, type VideoRepairTarget } from '../shared/video-repair';
 import { bundledAnime4kShader, disposeAnime4kShader } from './player/anime4k';
 import type { PlaybackShortcut } from '../shared/playback-shortcuts';
 import type { WindowsVideoSurface } from './player/windows-video-surface';
 import { captureFirstVisibleFrame } from './player/cover';
 import { inspectVideoStream } from './player/probe';
+import { VodLibraryScraper, VOD_QUALITY_MAX_AGE } from './sources/vod-library-scraper';
 import { resolutionLabel, type VideoDimensions } from './sources/stream-quality';
 import { VIDEO_ENHANCEMENT_MODES, type VideoEnhancementMode } from '../shared/types';
 
@@ -69,6 +73,7 @@ let checkingTmdbCredential = false;
 let controller: MpvController | null = null;
 let videoSurface: WindowsVideoSurface | null = null;
 let videoBounds: VideoSurfaceBounds | null = null;
+let fullscreenOverlayTop: number | null = null;
 let playRequest = 0;
 let pendingVodSwitch: AbortController | undefined;
 interface VodPlaybackSession {
@@ -84,9 +89,14 @@ interface VodPlaybackSession {
   lookup?: Promise<void>;
   loaded: boolean;
   quality?: VodQualityProgress;
+  switching?: VodSwitchProgress;
+  failedRoutes: Set<string>;
+  stallTimer?: NodeJS.Timeout;
 }
 
 let vodPlayback: VodPlaybackSession | undefined;
+let vodLibrary: VodLibraryScraper | undefined;
+let repairQueue: VideoRepairQueue | undefined;
 let playbackWork = Promise.resolve();
 
 function runPlaybackWork<T>(operation: () => Promise<T>): Promise<T> {
@@ -119,6 +129,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   videoExtensions: [...VIDEO_EXTS],
   hardwareDecode: true,
   autoHdScrape: true,
+  automaticVideoRepair: DEFAULT_AUTOMATIC_VIDEO_REPAIR,
   anime4kEnhancement: true,
   autoMetadataScrape: true,
   cacheDir: '',
@@ -297,6 +308,9 @@ async function runScan(sourceId: string, background = false): Promise<ScanSummar
 
   const onProgress = background ? undefined : (p: ScanProgress) => broadcast(IPC.evScan, p);
   log('[scan] 开始', source.name, `(${source.kind})`, 'root=', String((source.config as { root?: unknown }).root ?? ''));
+  const newVideos: MediaItem[] = [];
+  const online = source.config.kind === 'online' ? source.config : undefined;
+  const firstScan = source.lastScanAt === null || (source.lastScanCount === 0 && !source.lastError);
   try {
     const summary = await scanSource({
       source,
@@ -304,6 +318,12 @@ async function runScan(sourceId: string, background = false): Promise<ScanSummar
       repo,
       ignorePatterns: settings.ignorePatterns,
       indexOnly: source.kind === 'online',
+      onItemBatch: online ? (_, added) => {
+        for (const item of added) {
+          if (isVideo(item) && (online.vod || online.vodOnly || online.query || item.ext !== 'm3u8' ||
+              item.durationSec || (item.seriesKey && item.episode !== null))) newVideos.push(item);
+        }
+      } : undefined,
       onProgress,
       signal: ac.signal,
     });
@@ -320,6 +340,14 @@ async function runScan(sourceId: string, background = false): Promise<ScanSummar
         lastScanCount: summary.found,
         lastError: summary.error,
       });
+    }
+    if (current?.enabled && newVideos.length) {
+      try {
+        const state = controller?.getState();
+        const playing = state && vodPlaybackFor(state)?.item;
+        repairQueue?.enqueueIndexed(newVideos, settings.automaticVideoRepair ?? DEFAULT_AUTOMATIC_VIDEO_REPAIR,
+          firstScan, playing);
+      } catch (error) { log('[repair] 无法排入新入库的视频', sourceId, error); }
     }
     broadcast(IPC.evLibrary, { reason: 'scan-done', sourceId, summary });
     if (current && !summary.error && !ac.signal.aborted) {
@@ -342,6 +370,7 @@ async function runScan(sourceId: string, background = false): Promise<ScanSummar
         }
       } catch (error) { log('[favorites] 更新提醒失败', sourceId, error); }
       if (settings.autoMetadataScrape) tmdbSync.enqueue(sourceId);
+      if (current.kind === 'online' && settings.autoHdScrape) vodLibrary?.enqueue(sourceId);
     }
     return summary;
   } finally {
@@ -497,7 +526,7 @@ function scheduleSaveProgress(): void {
 
 function syncVideoSurface(state = controller?.getState()): void {
   if (videoBounds && state?.itemId && (state.status === 'playing' || state.status === 'paused')) {
-    videoSurface?.show(videoBounds);
+    videoSurface?.show(videoBounds, win?.isFullScreen() ? fullscreenOverlayTop : null);
   } else {
     videoSurface?.hide();
   }
@@ -506,17 +535,23 @@ function syncVideoSurface(state = controller?.getState()): void {
 function trackFullscreenPointer(window: BrowserWindow): () => void {
   // The native mpv child window receives mouse movement over the video.
   const initial = screen.getCursorScreenPoint();
-  let moved = false;
+  let previousPoint = initial;
   let previousDistance: number | null = null;
   const timer = setInterval(() => {
     const { x, y } = screen.getCursorScreenPoint();
-    moved ||= x !== initial.x || y !== initial.y;
+    const moved = x !== previousPoint.x || y !== previousPoint.y;
+    previousPoint = { x, y };
     const bounds = window.getContentBounds();
     const bottom = bounds.y + bounds.height;
     const inside = x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bottom;
-    const distance = moved && inside && window.isFocused() ? bottom - y : null;
-    if (distance === previousDistance) return;
-    previousDistance = distance;
+    if (!inside || !window.isFocused()) {
+      if (previousDistance === null) return;
+      previousDistance = null;
+    } else {
+      if (!moved) return;
+      previousDistance = bottom - y;
+    }
+    const distance = previousDistance;
     if (!window.webContents.isDestroyed()) window.webContents.send(IPC.evPlaybackPointer, distance);
   }, 50);
   return () => clearInterval(timer);
@@ -587,6 +622,7 @@ async function runPlayerCommand(payload: { command: string; value?: number | str
     default:
       return { handled: false };
   }
+  if (controller?.getState().fullscreen) broadcast(IPC.evPlaybackInteraction, null);
   return { handled: true };
 }
 
@@ -622,8 +658,8 @@ async function ensureController(): Promise<MpvController> {
     if (controller !== c) return;
     const session = vodPlaybackFor(state);
     const sourceSize = state.videoEnhancement?.source;
-    if (session && state.itemId && sourceSize && !pendingVodSwitch && session.quality?.phase !== 'switching' &&
-        session.currentId === 'original') {
+    if (session) watchVodPlayback(session, c, state);
+    if (session && state.itemId && sourceSize && !pendingVodSwitch && session.currentId === 'original') {
       const key = state.itemId + ':' + sourceSize.width + 'x' + sourceSize.height;
       if (key !== savedDimensions) {
         savedDimensions = key;
@@ -635,10 +671,6 @@ async function ensureController(): Promise<MpvController> {
     if (session && session.currentId === 'original' && sourceSize && !pendingVodSwitch) {
       session.routes[0]!.resolution = resolutionLabel(sourceSize);
     }
-    if (settings.autoHdScrape && session && state.duration > 0 && sourceSize && !session.quality && !pendingVodSwitch &&
-        !session.scrape.signal.aborted && state.status === 'playing' && resolutionLabel(sourceSize) !== '4K') {
-      startVodScrape(session, c, sourceSize);
-    }
     sendPlayerState(state);
     if (!state.itemId?.startsWith('live:')) scheduleSaveProgress();
   });
@@ -647,7 +679,7 @@ async function ensureController(): Promise<MpvController> {
   });
   c.on('shortcut', (shortcut: Pick<PlaybackShortcut, 'command' | 'value'>) => {
     if (controller !== c || !videoBounds) return;
-    void runPlayerCommand(shortcut);
+    void runPlayerCommand(shortcut).catch(() => undefined);
   });
   controller = c;
   if (win?.isFullScreen()) c.setEmbeddedFullscreen(true);
@@ -676,11 +708,13 @@ async function playWithBuiltin(
     if (config.kind === 'online') {
       vodPlayback = {
         request, item, reference: config.vod, currentId: 'original',
-        routes: [{ id: 'original', name: vodSourceName(config.vod) ?? '影库原片源', paths: [item.path], confirmedEdition: true }],
-        verifiedRoutes: new Map(), cancel: new AbortController(), scrape: new AbortController(), loaded: false,
+        routes: [{ id: 'original', name: vodSourceName(config.vod) ?? source.name, paths: [item.path], confirmedEdition: true }],
+        verifiedRoutes: new Map([['original', resolved]]), failedRoutes: new Set(),
+        cancel: new AbortController(), scrape: new AbortController(), loaded: false,
       };
+      void loadVodRoutes(vodPlayback).catch(() => undefined);
     }
-    await current.play({
+    const target: PlaybackTarget = {
       itemId: item.id,
       url: resolved.url,
       headers: resolved.headers,
@@ -690,7 +724,25 @@ async function playWithBuiltin(
       title: item.seriesTitle ? [item.seriesTitle, fmtEpisode(item)].filter(Boolean).join(' ') : item.title,
       startAt,
       subtitles,
-    });
+    };
+    const session = vodPlayback?.request === request ? vodPlayback : undefined;
+    const stored = session && settings.autoHdScrape ? repo.getVodQuality(item.id) : null;
+    const preferred = stored && Date.now() - stored.checkedAt <= VOD_QUALITY_MAX_AGE ? stored.upgrade : null;
+    const repairedId = repairSourceId('4k');
+    if (session) addVideoRepairChoices(session);
+    const repaired = session?.verifiedRoutes.get(repairedId);
+    const native4k = preferred ? resolutionLabel(preferred.dimensions) === '4K'
+      : item.width && item.height && resolutionLabel({ width: item.width, height: item.height }) === '4K';
+    let media = preferred?.media ?? resolved;
+    if (session && repaired && !native4k) {
+      media = repaired;
+      session.currentId = repairedId;
+    } else if (preferred && session) {
+      saveVerifiedVodChoice(session, preferred);
+      session.currentId = preferred.route.id;
+      session.quality = { phase: 'upgraded', name: preferred.route.name, resolution: resolutionLabel(preferred.dimensions) };
+    }
+    await current.play({ ...target, ...media, hlsBitrate: media.hlsBitrate });
     return request === playRequest ? { mode: 'mpv', message: '使用内置 mpv 播放' } : CANCELLED_PLAY;
   });
 }
@@ -719,7 +771,7 @@ async function playWithExternal(
 function requireOnlinePlayback(itemId: string) {
   const current = controller;
   const state = current?.getState();
-  if (!current || !state || state.itemId !== itemId || (state.status !== 'playing' && state.status !== 'paused')) {
+  if (!current || !state || state.itemId !== itemId || state.status === 'idle' || state.status === 'ended') {
     throw new Error('请在在线播放中切换片源');
   }
   const session = vodPlaybackFor(state);
@@ -733,11 +785,70 @@ function vodPlaybackFor(state: PlayerState): VodPlaybackSession | undefined {
 
 function sendPlayerState(state: PlayerState): void {
   const session = vodPlaybackFor(state);
-  broadcast(IPC.evPlayer, session ? { ...state, vodSourceId: session.currentId, vodQuality: session.quality } : state);
+  if (!session) {
+    broadcast(IPC.evPlayer, state);
+    return;
+  }
+  const videoRepairs = repo.listVideoRepairs(session.item.id).map(({ target, status, error }) => ({ target, status, error }));
+  broadcast(IPC.evPlayer, {
+    ...state, vodSourceId: session.currentId, vodQuality: session.quality, vodSwitch: session.switching, videoRepairs,
+  });
+}
+
+function availableRepairTools() {
+  const roots = [join(process.resourcesPath, 'repair-tools'), join(process.cwd(), 'vendor', 'repair-tools')];
+  for (const root of roots) {
+    const video2x = join(root, 'video2x', 'video2x.exe');
+    const ffmpeg = join(root, 'ffmpeg.exe');
+    if (existsSync(video2x) && existsSync(ffmpeg)) return { video2x, ffmpeg };
+  }
+  return null;
+}
+
+function addVideoRepairChoices(session: VodPlaybackSession): void {
+  for (const job of repo.listVideoRepairs(session.item.id)) {
+    const id = repairSourceId(job.target);
+    if (job.status !== 'ready' || !job.video || !existsSync(job.video.path)) continue;
+    const resolution = job.target.toUpperCase();
+    if (!session.routes.some((route) => route.id === id)) {
+      session.routes.push({ id, name: 'Real-ESRGAN 修复', paths: [], resolution, restored: true });
+    }
+    session.verifiedRoutes.set(id, { url: job.video.path, headers: {} });
+  }
+}
+
+function saveVerifiedVodChoice(session: VodPlaybackSession, upgrade: VerifiedVodUpgrade): void {
+  const route = session.routes.find(({ id }) => id === upgrade.route.id) ?? { ...upgrade.route };
+  route.resolution = resolutionLabel(upgrade.dimensions);
+  if (!session.routes.includes(route)) session.routes.push(route);
+  session.verifiedRoutes.set(route.id, upgrade.media);
+}
+
+function onVodLibraryChecked(itemId: string, upgrade: VerifiedVodUpgrade | null): void {
+  broadcast(IPC.evLibrary, { reason: 'vod-quality', itemId });
+  const state = controller?.getState();
+  if (!state || state.itemId !== itemId) return;
+  const session = vodPlaybackFor(state);
+  if (!session || pendingVodSwitch || session.quality?.phase === 'searching') return;
+  if (upgrade) {
+    saveVerifiedVodChoice(session, upgrade);
+    if (session.currentId !== upgrade.route.id) {
+      session.quality = { phase: 'ready', sourceId: upgrade.route.id, name: upgrade.route.name, resolution: resolutionLabel(upgrade.dimensions) };
+    }
+  } else if (!session.quality) session.quality = { phase: 'unavailable' };
+  sendPlayerState(state);
+}
+
+function queueExistingVodSources(): void {
+  for (const source of repo.listSources()) {
+    if (source.enabled && source.kind === 'online') vodLibrary?.enqueue(source.id);
+  }
 }
 
 function cancelVodPlayback(): void {
   pendingVodSwitch?.abort();
+  pendingVodSwitch = undefined;
+  clearTimeout(vodPlayback?.stallTimer);
   vodPlayback?.cancel.abort();
   vodPlayback?.scrape.abort();
   vodPlayback = undefined;
@@ -805,11 +916,10 @@ async function discoverVodQuality(
     if (!upgrade || signal.aborted || controller !== current || vodPlaybackFor(state) !== session ||
         (state.status !== 'playing' && state.status !== 'paused')) return;
     const resolution = resolutionLabel(upgrade.dimensions);
-    const route = session.routes.find(({ id }) => id === upgrade.route.id) ?? upgrade.route;
-    route.resolution = resolution;
-    if (!session.routes.includes(route)) session.routes.push(route);
-    session.verifiedRoutes.set(route.id, upgrade.media);
-    session.quality = { phase: 'ready', sourceId: route.id, name: route.name, resolution };
+    saveVerifiedVodChoice(session, upgrade);
+    repo.saveVodQuality(session.item.id, upgrade);
+    broadcast(IPC.evLibrary, { reason: 'vod-quality', itemId: session.item.id });
+    session.quality = { phase: 'ready', sourceId: upgrade.route.id, name: upgrade.route.name, resolution };
   } catch (error) {
     if (!signal.aborted) log('[online] 高清线路核验未完成', error);
   } finally {
@@ -824,53 +934,181 @@ async function listVodPlaybackSources(itemId: string, refresh = false): Promise<
   const { current, session } = requireOnlinePlayback(itemId);
   await loadVodRoutes(session, refresh);
   if (controller !== current || vodPlaybackFor(current.getState()) !== session) throw new Error('当前播放已更改');
-  return { currentId: session.currentId, choices: session.routes.map(({ id, name, resolution }) => ({ id, name, resolution })) };
+  addVideoRepairChoices(session);
+  return { currentId: session.currentId, choices: session.routes.map(({ id, name, resolution, restored }) => ({ id, name, resolution, restored })) };
+}
+
+const VOD_STALL_TIMEOUT = 15_000;
+
+function vodPlaybackStalled(state: PlayerState): boolean {
+  return state.status === 'loading' || (state.status === 'playing' && state.pausedForCache);
+}
+
+function watchVodPlayback(session: VodPlaybackSession, current: MpvController, state: PlayerState): void {
+  const stalled = vodPlaybackStalled(state);
+  const exhausted = session.switching?.phase === 'exhausted';
+  if (pendingVodSwitch || exhausted || !stalled) {
+    clearTimeout(session.stallTimer);
+    session.stallTimer = undefined;
+  }
+  if (pendingVodSwitch) return;
+  if (exhausted) {
+    if ((state.status === 'playing' || state.status === 'paused') && !state.pausedForCache) {
+      session.switching = undefined;
+      session.failedRoutes.delete(session.currentId);
+    }
+    return;
+  }
+  if (state.status === 'error') {
+    void recoverVodPlayback(session, current, state.position);
+  } else if (stalled && !session.stallTimer) {
+    session.stallTimer = setTimeout(() => {
+      session.stallTimer = undefined;
+      const latest = current.getState();
+      if (controller === current && vodPlaybackFor(latest) === session && !pendingVodSwitch && vodPlaybackStalled(latest)) {
+        void recoverVodPlayback(session, current, latest.position);
+      }
+    }, VOD_STALL_TIMEOUT);
+  }
+}
+
+function beginVodSwitch(session: VodPlaybackSession, current: MpvController, automatic: boolean, name?: string): AbortController {
+  pendingVodSwitch?.abort();
+  const cancel = new AbortController();
+  pendingVodSwitch = cancel;
+  clearTimeout(session.stallTimer);
+  session.stallTimer = undefined;
+  session.scrape.abort();
+  if (session.quality?.phase === 'searching') session.quality = { phase: 'cancelled' };
+  session.switching = { phase: 'switching', automatic, name };
+  sendPlayerState(current.getState());
+  return cancel;
+}
+
+function endVodSwitch(session: VodPlaybackSession, current: MpvController, cancel: AbortController): void {
+  if (pendingVodSwitch !== cancel) return;
+  pendingVodSwitch = undefined;
+  const state = current.getState();
+  if (controller !== current || vodPlaybackFor(state) !== session) return;
+  watchVodPlayback(session, current, state);
+  sendPlayerState(state);
+}
+
+function markVodRouteFailed(session: VodPlaybackSession, sourceId: string): void {
+  session.failedRoutes.add(sourceId);
+  session.verifiedRoutes.delete(sourceId);
+  const route = session.routes.find(({ id }) => id === sourceId);
+  if (route && !route.restored) route.resolution = undefined;
+  if (repo.getVodQuality(session.item.id)?.upgrade?.route.id === sourceId) repo.invalidateVodQuality(session.item.id);
+  if (session.quality?.phase === 'ready' && session.quality.sourceId === sourceId) session.quality = { phase: 'unavailable' };
+}
+
+async function resolveVodRoute(
+  session: VodPlaybackSession, current: MpvController, route: VodRouteCandidate, signal: AbortSignal,
+): Promise<ResolvedMedia> {
+  const resolved = session.verifiedRoutes.get(route.id) ??
+    await getVodProvider(session.item, current).resolvePlayableRoute(route.paths, signal);
+  if (!resolved) throw new Error(route.name + '暂无可播放的本集线路');
+  return resolved;
+}
+
+async function playVodRoute(
+  session: VodPlaybackSession, current: MpvController, route: VodRouteCandidate,
+  media: ResolvedMedia, signal: AbortSignal, recoveryPosition?: number,
+): Promise<void> {
+  await runPlaybackWork(async () => {
+    signal.throwIfAborted();
+    if (controller !== current || vodPlaybackFor(current.getState()) !== session) throw new Error('当前播放已更改');
+    savePlaybackProgress();
+    await current.replaceSource(media, signal, { startAt: recoveryPosition, restoreOnFailure: recoveryPosition === undefined });
+    signal.throwIfAborted();
+    session.currentId = route.id;
+    if (route.restored) await current.setVideoEnhancement('off');
+    if (route.resolution && !route.restored) {
+      session.quality = { phase: 'upgraded', name: route.name, resolution: route.resolution };
+    } else if (session.quality?.phase === 'upgraded') {
+      session.quality = undefined;
+    }
+  });
+}
+
+async function recoverVodPlayback(session: VodPlaybackSession, current: MpvController, position: number): Promise<void> {
+  const failedId = session.currentId;
+  const cancel = beginVodSwitch(session, current, true);
+  const { signal } = cancel;
+  let attempted = false;
+  const recovered = () => {
+    const latest = current.getState();
+    return !attempted && (latest.status === 'paused' || (latest.status === 'playing' && !latest.pausedForCache));
+  };
+  try {
+    await loadVodRoutes(session);
+    signal.throwIfAborted();
+    if (recovered()) return;
+    for (const route of session.routes) {
+      if (route.id === failedId || route.restored || !route.confirmedEdition || session.failedRoutes.has(route.id)) continue;
+      try {
+        const media = await resolveVodRoute(session, current, route, AbortSignal.any([signal, AbortSignal.timeout(9_000)]));
+        signal.throwIfAborted();
+        if (recovered()) return;
+        if (!attempted) markVodRouteFailed(session, failedId);
+        attempted = true;
+        session.switching = { phase: 'switching', automatic: true, name: route.name, replacing: true };
+        sendPlayerState(current.getState());
+        await playVodRoute(session, current, route, media, signal, position);
+        session.switching = { phase: 'switched', automatic: true, name: route.name };
+        return;
+      } catch {
+        signal.throwIfAborted();
+        markVodRouteFailed(session, route.id);
+        session.switching = { phase: 'switching', automatic: true };
+        sendPlayerState(current.getState());
+      }
+    }
+    if (!recovered()) {
+      markVodRouteFailed(session, failedId);
+      session.switching = { phase: 'exhausted' };
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      session.switching = { phase: 'exhausted' };
+      log('[online] 自动换源失败', error);
+    }
+  } finally {
+    if (pendingVodSwitch === cancel && session.switching?.phase === 'switching') session.switching = undefined;
+    endVodSwitch(session, current, cancel);
+  }
 }
 
 async function switchVodPlaybackSource(itemId: string, sourceId: string): Promise<{ currentId: string }> {
   const { current, session } = requireOnlinePlayback(itemId);
+  const switchState = session.switching;
+  if (pendingVodSwitch && !(switchState?.phase === 'switching' && switchState.automatic && !switchState.replacing)) {
+    throw new Error('正在切换片源，请稍候');
+  }
+  addVideoRepairChoices(session);
   const route = session.routes.find(({ id }) => id === sourceId);
   if (!route) throw new Error('该片源已不在当前分集列表中');
-  if (route.id === session.currentId) return { currentId: route.id };
-  if (session.quality?.phase === 'switching') throw new Error('正在切换高清线路，请稍候');
-
-  session.scrape.abort();
-  const previousQuality = session.quality;
-  pendingVodSwitch?.abort();
-  const cancel = new AbortController();
-  pendingVodSwitch = cancel;
-  session.quality = { phase: 'switching' };
-  sendPlayerState(current.getState());
-  const verified = session.verifiedRoutes.get(route.id);
+  const state = current.getState();
+  if (sourceId === session.currentId && state.status !== 'error' && !state.pausedForCache && !vodPlaybackStalled(state)) {
+    return { currentId: sourceId };
+  }
+  const previousSwitch = session.switching;
+  const cancel = beginVodSwitch(session, current, false, route.name);
   try {
-    const provider = getVodProvider(session.item, current);
-    const resolved = verified ?? await provider.resolvePlayableRoute(route.paths, AbortSignal.any([cancel.signal, AbortSignal.timeout(20_000)]));
-    cancel.signal.throwIfAborted();
-    if (!resolved) throw new Error(route.name + '暂无可播放的本集线路');
-    return await runPlaybackWork(async () => {
-      cancel.signal.throwIfAborted();
-      if (controller !== current || vodPlaybackFor(current.getState()) !== session) throw new Error('当前播放已更改');
-      savePlaybackProgress();
-      await current.replaceSource(resolved, cancel.signal);
-      cancel.signal.throwIfAborted();
-      session.currentId = route.id;
-      session.quality = route.resolution ? { phase: 'upgraded', name: route.name, resolution: route.resolution } : undefined;
-      sendPlayerState(current.getState());
-      return { currentId: route.id };
-    });
+    const media = await resolveVodRoute(session, current, route, AbortSignal.any([cancel.signal, AbortSignal.timeout(15_000)]));
+    await playVodRoute(session, current, route, media, cancel.signal);
+    session.failedRoutes.delete(route.id);
+    session.switching = { phase: 'switched', automatic: false, name: route.name };
+    return { currentId: route.id };
   } catch (error) {
-    if (controller === current && vodPlaybackFor(current.getState()) === session && pendingVodSwitch === cancel) {
-      if (verified) {
-        session.verifiedRoutes.delete(route.id);
-        route.resolution = undefined;
-      }
-      session.quality = previousQuality?.phase === 'searching' ? { phase: 'cancelled' }
-        : previousQuality?.phase === 'ready' && previousQuality.sourceId === route.id ? { phase: 'unavailable' } : previousQuality;
-      sendPlayerState(current.getState());
+    if (!cancel.signal.aborted) {
+      markVodRouteFailed(session, route.id);
+      session.switching = previousSwitch?.phase === 'exhausted' ? previousSwitch : undefined;
     }
     throw error;
   } finally {
-    if (pendingVodSwitch === cancel) pendingVodSwitch = undefined;
+    endVodSwitch(session, current, cancel);
   }
 }
 
@@ -880,6 +1118,7 @@ async function handlePlay(itemId: string, restart = false): Promise<PlayResult> 
   const item = requireItem(itemId);
   const source = requireSource(item.sourceId);
   const provider = providerFor(source);
+  if (source.kind === 'online' && settings.autoHdScrape) vodLibrary?.enqueue(source.id, item.id);
   const resolved = await provider.resolvePlayUrl(item.path);
   if (request !== playRequest) return CANCELLED_PLAY;
   const record = repo.getPlayback(item.id);
@@ -893,6 +1132,11 @@ async function handlePlay(itemId: string, restart = false): Promise<PlayResult> 
       return { mode: 'external', message: await playWithExternal(item, resolved, startAt) };
     }
     throw new Error(`不支持的媒体类型：.${item.ext}`);
+  }
+
+  if (source.kind === 'online' && item.seriesKey) {
+    try { repairQueue?.enqueuePlayback(item); }
+    catch (error) { log('[repair] 无法排入当前播放的分集', error); }
   }
 
   if (engine === 'builtin') {
@@ -980,14 +1224,18 @@ function createWindow(): void {
   win.on('leave-full-screen', () => {
     stopTrackingPointer?.();
     stopTrackingPointer = undefined;
+    fullscreenOverlayTop = null;
     controller?.setEmbeddedFullscreen(false);
+    syncVideoSurface();
   });
   win.webContents.on('did-start-navigation', (details) => {
     if (!details.isMainFrame || details.isSameDocument) return;
+    fullscreenOverlayTop = null;
     videoBounds = null;
     videoSurface?.hide();
   });
   win.webContents.on('render-process-gone', () => {
+    fullscreenOverlayTop = null;
     videoBounds = null;
     videoSurface?.hide();
   });
@@ -996,6 +1244,7 @@ function createWindow(): void {
     cancelVodPlayback();
     log('[window] closed');
     win = null;
+    fullscreenOverlayTop = null;
     videoBounds = null;
     videoSurface = null;
     controller?.dispose();
@@ -1141,11 +1390,15 @@ function registerIpc(): void {
     for (const value of [patch.autoHdScrape, patch.autoMetadataScrape, patch.anime4kEnhancement]) {
       if (value !== undefined && typeof value !== 'boolean') throw new Error('自动刮削设置无效');
     }
+    if (patch.automaticVideoRepair !== undefined && !['off', '2k', '4k', 'both'].includes(patch.automaticVideoRepair)) {
+      throw new Error('视频修复设置无效');
+    }
     settings = { ...settings, ...patch };
     for (const [k, v] of Object.entries(patch)) repo.setSetting(k, v);
-    if (patch.autoHdScrape === false && controller && vodPlayback && !vodPlayback.manualScrape) {
-      cancelVodScrape(vodPlayback, controller);
-    }
+    if (patch.autoHdScrape === false) {
+      vodLibrary?.cancel();
+      if (controller && vodPlayback && !vodPlayback.manualScrape) cancelVodScrape(vodPlayback, controller);
+    } else if (patch.autoHdScrape === true) queueExistingVodSources();
     if (patch.mpvPath !== undefined || patch.hardwareDecode !== undefined || patch.player !== undefined) {
       await refreshMpvLocation();
       // mpv 路径、硬解或内置参数变化后旧进程参数已失效，销毁让下次播放按新配置重建
@@ -1373,6 +1626,14 @@ function registerIpc(): void {
     syncVideoSurface();
   });
 
+  ipcMain.handle(IPC.playSurfaceOverlay, (event, top: unknown) => {
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) return;
+    if (top !== null && (typeof top !== 'number' || !Number.isFinite(top) || top < 0 || !win.isFullScreen())) return;
+    if (top === fullscreenOverlayTop) return;
+    fullscreenOverlayTop = top;
+    syncVideoSurface();
+  });
+
   handle(IPC.playItem, (payload: { itemId: string; restart?: boolean }) => handlePlay(payload.itemId, payload.restart === true));
 
   handle(IPC.playVodSources, (payload: { itemId: string; refresh?: boolean }) =>
@@ -1381,7 +1642,7 @@ function registerIpc(): void {
     switchVodPlaybackSource(payload?.itemId, payload?.sourceId));
   handle(IPC.playVodScrape, (payload: { itemId: string }) => {
     const { current, session } = requireOnlinePlayback(payload?.itemId);
-    if (pendingVodSwitch || session.quality?.phase === 'searching' || session.quality?.phase === 'switching') {
+    if (pendingVodSwitch || session.quality?.phase === 'searching') {
       throw new Error('当前正在处理片源，请稍候');
     }
     const state = current.getState();
@@ -1396,12 +1657,28 @@ function registerIpc(): void {
     return { cancelled: cancelVodScrape(session, current) };
   });
 
+  handle(IPC.videoRepairTools, () => ({ available: Boolean(availableRepairTools()) }));
+  handle(IPC.videoRepairProgress, (payload: { itemId: string }) => {
+    const item = requireItem(payload?.itemId);
+    if (requireSource(item.sourceId).kind !== 'online') return null;
+    return repairQueue?.getProgress(item) ?? null;
+  });
+  handle(IPC.videoRepairQueue, (payload: { itemId: string; target: VideoRepairTarget }) => {
+    const item = requireItem(payload?.itemId);
+    if (!VIDEO_REPAIR_TARGETS.includes(payload?.target) || !isVideo(item)) throw new Error('视频修复请求无效');
+    if (requireSource(item.sourceId).kind !== 'online') throw new Error('请从在线影库选择要修复的剧集');
+    if (!repairQueue) throw new Error('视频修复尚未启动');
+    repairQueue.enqueue(item.id, payload.target);
+    return { queued: true };
+  });
+
   handle(IPC.playCommand, runPlayerCommand);
   handle(IPC.playLive, handleLive);
 
   handle(IPC.playStop, async () => {
     cancelVodPlayback();
     ++playRequest;
+    fullscreenOverlayTop = null;
     videoBounds = null;
     videoSurface?.hide();
     if (videoSurface && win?.isFullScreen()) win.setFullScreen(false);
@@ -1432,6 +1709,26 @@ async function bootstrap(): Promise<void> {
 
   const located = await refreshMpvLocation();
   log('[nebula] mpv:', located.message);
+  vodLibrary = new VodLibraryScraper(repo, (source) => {
+    if (!mpvPath) return null;
+    const candidate = providerFor(source);
+    return candidate instanceof OnlineVideoProvider ? candidate : null;
+  }, electronFetch, onVodLibraryChecked, (error) => log('[online] 影库高清核验未完成', error));
+  if (settings.autoHdScrape) queueExistingVodSources();
+  repairQueue = new VideoRepairQueue(repo, availableRepairTools, () => join(settings.cacheDir, 'video-repairs'),
+    (item, source) => {
+      const saved = repo.getVodQuality(item.id);
+      return saved?.upgrade && Date.now() - saved.checkedAt <= VOD_QUALITY_MAX_AGE
+        ? Promise.resolve({ ...saved.upgrade.media, dimensions: saved.upgrade.dimensions }) : providerFor(source).resolvePlayUrl(item.path);
+    }, (itemId) => {
+      const state = controller?.getState();
+      const session = state && vodPlaybackFor(state);
+      if (state && session?.item.id === itemId) {
+        addVideoRepairChoices(session);
+        sendPlayerState(state);
+      }
+    }, (error) => log('[repair] 后台视频修复中断', error));
+  repairQueue.start();
 
   mobileSync = new MobileSync({ repo, providerFor: (id) => providerFor(requireSource(id)), artwork: libraryArtwork, isVideo,
     onProgress: () => broadcast(IPC.evLibrary, { reason: 'mobile-playback' }),
@@ -1499,6 +1796,8 @@ process.on('unhandledRejection', (reason) => {
 
 app.on('before-quit', () => {
   quitting = true;
+  vodLibrary?.cancel();
+  repairQueue?.dispose();
   cancelVodPlayback();
   for (const scan of scanning.values()) scan.abort();
   mobileSync?.dispose();

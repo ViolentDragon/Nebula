@@ -136,6 +136,7 @@ export interface MediaItem {
 
   /** 技术标签：2160p / 1080p / WEB-DL / BluRay / HEVC / DDP5.1 … */
   resolution: string | null;
+  verifiedOnlineResolution?: string | null;
   quality: string | null;
   videoCodec: string | null;
   audioCodec: string | null;
@@ -280,7 +281,9 @@ export interface PlayerState {
   fillVideo: boolean;
   videoEnhancement?: VideoEnhancementState;
   vodSourceId?: string;
+  videoRepairs?: import('./video-repair').VideoRepairStatus[];
   vodQuality?: import('./vod-search').VodQualityProgress;
+  vodSwitch?: import('./vod-search').VodSwitchProgress;
 }
 
 export interface PlaybackChapter {
@@ -387,6 +390,7 @@ export interface AppSettings {
   videoExtensions: string[];
   hardwareDecode: boolean;
   autoHdScrape: boolean;
+  automaticVideoRepair?: import('./video-repair').AutomaticVideoRepair;
   anime4kEnhancement: boolean;
   autoMetadataScrape: boolean;
   cacheDir: string;

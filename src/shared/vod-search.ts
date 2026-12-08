@@ -25,12 +25,18 @@ export interface VodPlaybackSource {
   id: string;
   name: string;
   resolution?: string;
+  restored?: boolean;
 }
 
 export type VodQualityProgress =
-  | { phase: 'searching' | 'switching' | 'unavailable' | 'cancelled' }
+  | { phase: 'searching' | 'unavailable' | 'cancelled' }
   | { phase: 'ready'; sourceId: string; name: string; resolution: string }
   | { phase: 'upgraded'; name: string; resolution: string };
+
+export type VodSwitchProgress =
+  | { phase: 'switching'; automatic: boolean; name?: string; replacing?: boolean }
+  | { phase: 'switched'; automatic: boolean; name: string }
+  | { phase: 'exhausted' };
 
 export interface VodPlaybackSources {
   currentId: string;

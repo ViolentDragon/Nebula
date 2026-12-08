@@ -55,15 +55,33 @@ export function createFavorites(repo: Pick<Repository, 'db' | 'browse' | 'getSer
   function list(): FavoritesState {
     const groups = db.prepare('SELECT id, name FROM favorite_groups ORDER BY name COLLATE NOCASE, id').all()
       .map(({ id, name }) => ({ id: String(id), name: String(name) }));
-    const entries: FavoriteEntry[] = db.prepare(
+    const rows = db.prepare(
       'SELECT work_key, title, group_id, unread, updated_at FROM favorites ORDER BY added_at DESC, work_key',
-    ).all().map((row) => ({
-      workKey: String(row.work_key),
-      title: String(row.title),
-      groupId: typeof row.group_id === 'string' ? row.group_id : null,
-      unread: Number(row.unread),
-      updatedAt: typeof row.updated_at === 'number' ? row.updated_at : null,
-    }));
+    ).all();
+    const keys = rows.map(({ work_key }) => String(work_key));
+    const cards = keys.length ? repo.browse({ group: 'catalog', limit: keys.length }, keys).entries ?? [] : [];
+    const artwork = new Map<string, FavoriteEntry['artwork']>();
+    for (const card of cards) {
+      if (!card.workKey) continue;
+      const item = card.kind === 'series' ? card.series : card.item;
+      artwork.set(card.workKey, {
+        id: 'artworkId' in item ? item.artworkId : item.id,
+        poster: item.poster,
+        posterItemId: item.posterItemId ?? null,
+      });
+    }
+    const entries: FavoriteEntry[] = rows.map((row) => {
+      const workKey = String(row.work_key);
+      const image = artwork.get(workKey);
+      return {
+        workKey,
+        title: String(row.title),
+        groupId: typeof row.group_id === 'string' ? row.group_id : null,
+        unread: Number(row.unread),
+        updatedAt: typeof row.updated_at === 'number' ? row.updated_at : null,
+        ...(image ? { artwork: image } : {}),
+      };
+    });
     return { groups, entries };
   }
 

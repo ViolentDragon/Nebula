@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { windowsExecutables } from './release-assets.mjs';
 
@@ -17,6 +17,12 @@ export function compareVersions(a, b) {
     if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
   }
   return 0;
+}
+
+export function localReleaseTags(release) {
+  return readdirSync(release, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith('v') && versionParts(entry.name))
+    .map(({ name }) => name);
 }
 
 export async function withReleaseLock(action) {
@@ -57,39 +63,66 @@ function requireFile(path) {
   }
 }
 
-function replaceDesktop(release, source) {
-  const desktop = join(release, 'desktop');
-  const hadDesktop = existsSync(desktop);
-  if (hadDesktop) checkDirectory(desktop);
-
-  const stage = mkdtempSync(join(release, '.desktop-sync-'));
-  const next = join(stage, 'next');
-  const previous = join(stage, 'previous');
-  let installed = false;
+function refreshLocalApps(release, apps) {
+  const stage = mkdtempSync(join(release, '.app-sync-'));
+  const moves = [];
+  let keepStage = false;
   try {
-    cpSync(source, next, { recursive: true, preserveTimestamps: true, force: false, errorOnExist: true });
-    if (hadDesktop) renameSync(desktop, previous);
-    try {
-      renameSync(next, desktop);
-      installed = true;
-    } catch (error) {
-      if (hadDesktop) renameSync(previous, desktop);
-      throw error;
+    for (const [index, app] of apps.entries()) {
+      const { from, to, directory } = app;
+      checkDirectory(dirname(to));
+      const existing = lstatSync(to, { throwIfNoEntry: false });
+      if (existing && !(directory ? existing.isDirectory() : existing.isFile())) {
+        throw new Error('安装路径不可用：' + to);
+      }
+      const next = join(stage, `next-${index}`);
+      const previous = join(stage, `previous-${index}`);
+      cpSync(from, next, { recursive: directory, preserveTimestamps: true, force: false, errorOnExist: true });
+      moves.push({ to, next, previous, existing, backedUp: false, replaced: false });
     }
+
+    for (const move of moves) {
+      if (move.existing) {
+        renameSync(move.to, move.previous);
+        move.backedUp = true;
+      }
+      renameSync(move.next, move.to);
+      move.replaced = true;
+    }
+  } catch (error) {
+    const failures = [];
+    for (const move of moves.reverse()) {
+      try {
+        if (move.replaced) renameSync(move.to, move.next);
+        if (move.backedUp) renameSync(move.previous, move.to);
+      } catch (restoreError) {
+        failures.push(restoreError.message);
+      }
+    }
+    if (failures.length) {
+      keepStage = true;
+      throw new Error(`本地软件包同步失败：${error.message}。恢复文件位于 ${stage}。 ${failures.join(' | ')}`);
+    }
+    throw error;
   } finally {
-    // Keep the previous desktop available if a failed swap could not be rolled back.
-    if (installed || !existsSync(previous)) {
+    if (!keepStage) {
       checkDirectory(stage);
       rmSync(stage, { recursive: true, force: true, maxRetries: 2 });
     }
   }
 }
 
-export function maintainLocalRelease(release, version, product, { directoryOnly = false } = {}) {
-  const versionNumber = versionParts(version);
-  if (!versionNumber || version.startsWith('v')) throw new Error('无效的 Windows 软件包版本：' + version);
-  checkDirectory(release);
+function checkLatestVersion(release, version) {
+  const current = versionParts(version);
+  if (!current || version.startsWith('v')) throw new Error('无效的 Windows 软件包版本：' + version);
+  if (localReleaseTags(release).some((tag) => compareVersions(versionParts(tag), current) > 0)) {
+    throw new Error('已有更新的版本目录，请使用 update-release.cmd --package-only 构建下一版');
+  }
+}
 
+export function maintainLocalRelease(release, version, product, { directoryOnly = false, includeAndroid = false } = {}) {
+  checkDirectory(release);
+  checkLatestVersion(release, version);
   const tag = 'v' + version;
   const output = join(release, tag);
   const source = join(output, 'win-unpacked');
@@ -101,36 +134,36 @@ export function maintainLocalRelease(release, version, product, { directoryOnly 
     for (const file of windowsExecutables(version, product)) requireFile(join(output, file));
   }
 
-  const directories = readdirSync(release, { withFileTypes: true }).filter((entry) => entry.isDirectory());
-  const versionDirectories = directories.filter(({ name }) => name.startsWith('v') && versionParts(name));
-  if (versionDirectories.some(({ name }) => compareVersions(versionParts(name), versionNumber) > 0)) {
-    throw new Error('已存在更新的版本目录，无法将 desktop 更新为 ' + tag);
+  const apps = [{ from: source, to: join(release, 'desktop'), directory: true }];
+  if (includeAndroid) {
+    const snapshot = join(output, 'android');
+    checkDirectory(snapshot);
+    const apk = 'Nebula-Android.apk';
+    const from = join(snapshot, apk);
+    requireFile(from);
+    const android = join(release, 'android');
+    mkdirSync(android, { recursive: true });
+    checkDirectory(android);
+    apps.push({ from, to: join(android, apk), directory: false });
   }
-
-  const previousBackup = /^\.(?:desktop|v\d+\.\d+\.\d+)(?:-[\w-]+)?-previous-\d+$/;
-  const old = directoryOnly ? [] : directories
-    .filter(({ name }) => previousBackup.test(name) || (name !== tag && name.startsWith('v') && versionParts(name)))
-    .map(({ name }) => join(release, name));
-  for (const path of old) checkDirectory(path);
-
-  replaceDesktop(release, source);
-  for (const path of old) {
-    checkDirectory(path);
-    rmSync(path, { recursive: true, force: true, maxRetries: 2 });
-  }
-  console.log('[pack] desktop 已同步到 ' + tag + '，清理了 ' + old.length + ' 个旧目录。');
+  refreshLocalApps(release, apps);
+  console.log('[pack] 已同步 ' + (includeAndroid ? 'desktop 与 android' : 'desktop') + '，本次产物位于 ' + tag + '。');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
     await withReleaseLock(() => {
-      buildWindows(args);
-      // Keep custom electron-builder output independent of the standard release directories.
-      if (args.every((arg) => ['--dir', '--publish=never'].includes(arg))) {
-        const { version, productName } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-        maintainLocalRelease(releaseDir, version, productName, { directoryOnly: args.includes('--dir') });
+      const syncDesktop = args.every((arg) => ['--dir', '--publish=never'].includes(arg));
+      const { version, productName } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+      if (syncDesktop) {
+        checkLatestVersion(releaseDir, version);
+        if (existsSync(join(releaseDir, 'v' + version, 'android', 'Nebula-Android.apk'))) {
+          throw new Error('此版本已完成归档，请使用 update-release.cmd --package-only 构建下一版');
+        }
       }
+      buildWindows(args);
+      if (syncDesktop) maintainLocalRelease(releaseDir, version, productName, { directoryOnly: args.includes('--dir') });
     });
   } catch (error) {
     console.error('[pack] ' + error.message);

@@ -1,6 +1,6 @@
 /** SQLite DDL — 迁移通过 PRAGMA user_version 递增执行 */
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 9;
 
 export const DDL_V1 = `
 CREATE TABLE IF NOT EXISTS sources (
@@ -89,6 +89,20 @@ export const WORK_KEY = `CASE
 
 export const DDL_V4 = `ALTER TABLE items ADD COLUMN search_alias TEXT;`;
 
+function libraryItemsView(extraColumns = ''): string {
+  return `
+CREATE VIEW library_items AS
+  SELECT items.*, ${WORK_KEY} AS work_key, ${extraColumns}
+         COALESCE(poster, tmdb_poster) AS display_poster,
+         COALESCE(backdrop, tmdb_backdrop) AS display_backdrop,
+         COALESCE(overview, tmdb_overview) AS display_overview,
+         COALESCE(rating, tmdb_rating) AS display_rating,
+         CASE WHEN series_key IS NULL THEN COALESCE(year, tmdb_year)
+           ELSE COALESCE(tmdb_year, year) END AS display_year
+  FROM items LEFT JOIN tmdb_metadata ON tmdb_work_key = (${WORK_KEY});
+`;
+}
+
 export const DDL_V5 = `
 CREATE TABLE tmdb_metadata (
   tmdb_work_key TEXT PRIMARY KEY,
@@ -100,16 +114,7 @@ CREATE TABLE tmdb_metadata (
   tmdb_rating REAL,
   checked_at INTEGER NOT NULL
 );
-
-CREATE VIEW library_items AS
-  SELECT items.*, ${WORK_KEY} AS work_key,
-         COALESCE(poster, tmdb_poster) AS display_poster,
-         COALESCE(backdrop, tmdb_backdrop) AS display_backdrop,
-         COALESCE(overview, tmdb_overview) AS display_overview,
-         COALESCE(rating, tmdb_rating) AS display_rating,
-         CASE WHEN series_key IS NULL THEN COALESCE(year, tmdb_year)
-           ELSE COALESCE(tmdb_year, year) END AS display_year
-  FROM items LEFT JOIN tmdb_metadata ON tmdb_work_key = (${WORK_KEY});
+${libraryItemsView()}
 `;
 
 export const DDL_V6 = `
@@ -127,4 +132,36 @@ CREATE TABLE favorites (
   added_at INTEGER NOT NULL,
   updated_at INTEGER
 );
+`;
+
+export const DDL_V7 = `
+CREATE TABLE vod_quality (
+  item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  checked_at INTEGER NOT NULL,
+  verified_resolution TEXT,
+  stream TEXT
+);
+
+DROP VIEW library_items;
+${libraryItemsView('(SELECT verified_resolution FROM vod_quality WHERE item_id = items.id) AS verified_online_resolution,')}
+`;
+
+export const DDL_V8 = `
+CREATE TABLE video_repairs (
+  item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  target TEXT NOT NULL,
+  status TEXT NOT NULL,
+  path TEXT,
+  width INTEGER,
+  height INTEGER,
+  error TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (item_id, target)
+);
+`;
+
+export const DDL_V9 = `
+ALTER TABLE video_repairs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE video_repairs ADD COLUMN expand_series INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS video_repairs_pending_idx ON video_repairs(priority DESC, updated_at) WHERE status = 'queued';
 `;

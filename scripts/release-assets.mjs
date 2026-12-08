@@ -15,7 +15,7 @@ export function windowsExecutables(version, product) {
   return [`${product}-${version}-x64.exe`, `${product}-${version}-portable.exe`];
 }
 
-export function collectReleaseAssets(releaseDir, tag, product, { requireWindows = false, extrasOnly = false } = {}) {
+export function collectReleaseAssets(releaseDir, tag, product, { requireWindows = false, requireAndroid = false, extrasOnly = false } = {}) {
   if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)) throw new Error('请输入 v主版本.次版本.补丁版本');
   const assets = new Map();
   const output = join(releaseDir, tag);
@@ -48,9 +48,13 @@ export function collectReleaseAssets(releaseDir, tag, product, { requireWindows 
   }
 
   addDirectory(output, platformFiles, windows);
+  const apk = 'Nebula-Android.apk';
+  const snapshot = join(output, 'android', apk);
+  const hasSnapshot = existsSync(snapshot);
+  if (requireAndroid && !hasSnapshot) throw new Error(`缺少本次发布的 Android 软件包：${snapshot}`);
   for (const [platform, pattern] of Object.entries(platforms)) {
-    addDirectory(join(releaseDir, platform), pattern);
     addDirectory(join(output, platform), pattern);
+    addDirectory(join(releaseDir, platform), pattern, platform === 'android' && hasSnapshot ? [apk] : []);
   }
   return [...assets.values()].sort((a, b) => a.name.localeCompare(b.name));
 }

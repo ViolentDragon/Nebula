@@ -1,6 +1,10 @@
 import { openDatabase, type SqliteHandle, type SqlValue } from './sqlite';
 import { USER_PROFILE_KEY } from '../user-profile';
-import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, SCHEMA_VERSION, WORK_KEY } from './schema';
+import type { RepairedVideo } from '../player/video-repair';
+import type { VideoRepairEpisodeStatus, VideoRepairStatus, VideoRepairTarget } from '../../shared/video-repair';
+import type { VerifiedVodUpgrade } from '../sources/online-video';
+import { resolutionLabel } from '../sources/stream-quality';
+import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, DDL_V7, DDL_V8, DDL_V9, SCHEMA_VERSION, WORK_KEY } from './schema';
 import { TMDB_CREDENTIAL_KEY, type TmdbMetadata, type TmdbWork } from '../metadata/tmdb';
 import { NUMBERED_TITLE_PREFIX, parseMediaFile } from '../scan/namer';
 import type {
@@ -70,6 +74,7 @@ function rowToItem(row: Row): MediaItem {
     seriesTitle: str(row['series_title']),
     genres: readGenres(row['genres']),
     resolution: str(row['resolution']),
+    verifiedOnlineResolution: str(row['verified_online_resolution']),
     quality: str(row['quality']),
     videoCodec: str(row['video_codec']),
     audioCodec: str(row['audio_codec']),
@@ -226,6 +231,19 @@ ON CONFLICT(source_id, path) DO UPDATE SET
   updated_at = excluded.updated_at
 `;
 
+type StoredRepair = VideoRepairStatus & { itemId: string; video: RepairedVideo | null };
+
+function rowToRepair(row: Row): StoredRepair {
+  const path = str(row['path']);
+  return {
+    itemId: mustStr(row['item_id']),
+    target: mustStr(row['target']) as VideoRepairTarget,
+    status: mustStr(row['status']) as VideoRepairStatus['status'],
+    error: str(row['error']),
+    video: path ? { path, width: mustNum(row['width']), height: mustNum(row['height']) } : null,
+  };
+}
+
 export interface Repository {
   readonly db: SqliteHandle;
   close(): void;
@@ -238,13 +256,25 @@ export interface Repository {
   deleteSource(id: string): void;
   clearSourceItems(sourceId: string): void;
   scheduleOnlineQualityRefresh(): void;
+  listVodQualityItems(sourceId: string, retryBefore: number): MediaItem[];
+  getVodQuality(itemId: string): { checkedAt: number; upgrade: VerifiedVodUpgrade | null } | null;
+  saveVodQuality(itemId: string, upgrade: VerifiedVodUpgrade | null): void;
+  invalidateVodQuality(itemId: string): void;
+  queueVideoRepair(itemId: string, target: VideoRepairTarget,
+    options?: { retry?: boolean; priority?: number; expandSeries?: boolean }): void;
+  getNextVideoRepair(preferredItemId?: string): StoredRepair | null;
+  listVideoRepairEpisodes(item: MediaItem): VideoRepairEpisodeStatus[];
+  finishVideoRepair(job: StoredRepair): void;
+  listVideoRepairs(itemId: string): StoredRepair[];
+  saveVideoRepair(job: StoredRepair): void;
+  recoverVideoRepairs(): void;
 
   beginScan(sourceId: string): void;
   finishScan(sourceId: string, seenItemIds: ReadonlySet<string>): void;
-  upsertItems(items: MediaItem[]): { added: number; updated: number };
+  upsertItems(items: MediaItem[]): { added: number; updated: number; addedItems: MediaItem[] };
   getItem(id: string): MediaItem | null;
   getItemsByIds(ids: string[]): MediaItem[];
-  browse(query: BrowseQuery): BrowseResult;
+  browse(query: BrowseQuery, workKeys?: readonly string[]): BrowseResult;
   getSeries(key: string, onlineOnly?: boolean): { summary: SeriesSummary; items: MediaItem[] } | null;
   updateWorkGenres(workKey: string, genres: Genre[] | null): void;
   sectionCounts(): Array<{ section: LibrarySection; count: number }>;
@@ -321,6 +351,9 @@ export function createRepository(file: string): Repository {
       }
       if (currentVersion < 5) db.exec(DDL_V5);
       if (currentVersion < 6) db.exec(DDL_V6);
+      if (currentVersion < 7) db.exec(DDL_V7);
+      if (currentVersion < 8) db.exec(DDL_V8);
+      if (currentVersion < 9) db.exec(DDL_V9);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       db.exec('COMMIT');
     } catch (err) {
@@ -417,6 +450,110 @@ export function createRepository(file: string): Repository {
       });
     },
 
+    listVodQualityItems(sourceId, retryBefore) {
+      return db.prepare(`
+        SELECT library_items.* FROM library_items LEFT JOIN vod_quality ON vod_quality.item_id = library_items.id
+        WHERE source_id = ? AND missing = 0 AND (checked_at IS NULL OR checked_at < ?)
+        ORDER BY COALESCE(season, 0) DESC, COALESCE(episode, 0) DESC, added_at DESC
+      `).all(sourceId, retryBefore).map(rowToItem);
+    },
+
+    getVodQuality(itemId) {
+      const row = db.prepare('SELECT * FROM vod_quality WHERE item_id = ?').get(itemId);
+      if (!row) return null;
+      const stream = str(row['stream']);
+      return { checkedAt: mustNum(row['checked_at']), upgrade: stream ? JSON.parse(stream) as VerifiedVodUpgrade : null };
+    },
+
+    saveVodQuality(itemId, upgrade) {
+      db.prepare(`
+        INSERT INTO vod_quality(item_id, checked_at, verified_resolution, stream)
+          SELECT id, ?, ?, ? FROM items WHERE id = ? AND missing = 0
+        ON CONFLICT(item_id) DO UPDATE SET checked_at = excluded.checked_at, verified_resolution = excluded.verified_resolution,
+          stream = excluded.stream
+      `).run(Date.now(), upgrade ? resolutionLabel(upgrade.dimensions) : null, upgrade ? JSON.stringify(upgrade) : null, itemId);
+    },
+
+    invalidateVodQuality(itemId) {
+      db.prepare('DELETE FROM vod_quality WHERE item_id = ?').run(itemId);
+    },
+
+    queueVideoRepair(itemId, target, { retry = false, priority = 0, expandSeries = false } = {}) {
+      db.prepare(`
+        INSERT INTO video_repairs(item_id, target, status, updated_at, priority, expand_series)
+          SELECT id, ?, 'queued', ?, ?, ? FROM items WHERE id = ? AND missing = 0
+        ON CONFLICT(item_id, target) DO UPDATE SET
+          status = CASE WHEN ? AND video_repairs.status = 'failed' THEN 'queued' ELSE video_repairs.status END,
+          error = CASE WHEN ? AND video_repairs.status = 'failed' THEN NULL ELSE video_repairs.error END,
+          priority = MAX(video_repairs.priority, excluded.priority),
+          expand_series = MAX(video_repairs.expand_series, excluded.expand_series)
+        WHERE excluded.priority > video_repairs.priority OR excluded.expand_series > video_repairs.expand_series
+          OR (? AND video_repairs.status = 'failed')
+      `).run(target, Date.now(), priority, Number(expandSeries), itemId, Number(retry), Number(retry), Number(retry));
+    },
+
+    getNextVideoRepair(preferredItemId) {
+      const row = db.prepare(`
+        SELECT video_repairs.* FROM video_repairs JOIN items ON items.id = item_id
+          JOIN sources ON sources.id = items.source_id
+        WHERE status = 'queued' AND items.missing = 0 AND sources.enabled = 1
+        ORDER BY (item_id = ? AND target = '4k') DESC,
+          video_repairs.priority DESC, video_repairs.updated_at, COALESCE(items.season, 1) DESC, items.episode DESC LIMIT 1
+      `).get(preferredItemId ?? '');
+      return row ? rowToRepair(row) : null;
+    },
+
+    listVideoRepairEpisodes(item) {
+      if (!item.seriesKey) return [];
+      return db.prepare(`
+        WITH ranked AS (
+          SELECT id, season, episode, episode_end, ROW_NUMBER() OVER (
+            PARTITION BY ${EPISODE_KEY} ORDER BY (id = ?) DESC, ${FILE_PREFERENCE}
+          ) AS preference
+          FROM library_items WHERE series_key = ? AND missing = 0 AND ${ONLINE_SOURCE_SCOPE}
+        )
+        SELECT ranked.id, ranked.season, ranked.episode, COALESCE(video_repairs.status, 'waiting') AS status
+        FROM ranked LEFT JOIN video_repairs ON item_id = ranked.id AND target = '4k'
+        WHERE preference = 1 ORDER BY ${FIRST_EPISODE_ORDER}
+      `).all(item.id, item.seriesKey).map((row) => ({
+        itemId: mustStr(row['id']),
+        season: num(row['season']),
+        episode: num(row['episode']),
+        status: mustStr(row['status']) as VideoRepairEpisodeStatus['status'],
+      }));
+    },
+
+    finishVideoRepair(job) {
+      tx(() => {
+        const expandSeries = db.prepare('SELECT expand_series FROM video_repairs WHERE item_id = ? AND target = ?')
+          .get(job.itemId, job.target)?.['expand_series'];
+        repo.saveVideoRepair(job);
+        if (!bool(expandSeries)) return;
+        const item = repo.getItem(job.itemId);
+        if (item && !item.missing) {
+          for (const episode of repo.listVideoRepairEpisodes(item)) {
+            if (episode.itemId !== job.itemId) repo.queueVideoRepair(episode.itemId, '4k', { priority: 1 });
+          }
+        }
+        db.prepare('UPDATE video_repairs SET expand_series = 0 WHERE item_id = ? AND target = ?').run(job.itemId, job.target);
+      });
+    },
+
+    listVideoRepairs(itemId) {
+      return db.prepare('SELECT * FROM video_repairs WHERE item_id = ? ORDER BY target').all(itemId).map(rowToRepair);
+    },
+
+    saveVideoRepair(job) {
+      db.prepare(`
+        UPDATE video_repairs SET status=?, path=?, width=?, height=?, error=?, updated_at=? WHERE item_id=? AND target=?
+      `).run(job.status, job.video?.path ?? null, job.video?.width ?? null, job.video?.height ?? null,
+        job.error, Date.now(), job.itemId, job.target);
+    },
+
+    recoverVideoRepairs() {
+      db.prepare("UPDATE video_repairs SET status = 'queued' WHERE status = 'running'").run();
+    },
+
     beginScan(sourceId) {
       db.prepare('UPDATE items SET missing = 1 WHERE source_id = ?').run(sourceId);
     },
@@ -429,7 +566,7 @@ export function createRepository(file: string): Repository {
     },
 
     upsertItems(items) {
-      if (items.length === 0) return { added: 0, updated: 0 };
+      if (items.length === 0) return { added: 0, updated: 0, addedItems: [] };
       const existing = new Set<string>();
       const chunkSize = 400;
       const ids = items.map((i) => i.id);
@@ -441,16 +578,19 @@ export function createRepository(file: string): Repository {
           .all(...(slice as SqlValue[]));
         for (const r of rows) existing.add(mustStr(r['id']));
       }
-      let added = 0;
+      const addedItems: MediaItem[] = [];
       let updated = 0;
       tx(() => {
-        for (const it of items) {
-          upsertStmt.run(...itemValues(it));
-          if (existing.has(it.id)) updated += 1;
-          else added += 1;
+        for (const item of items) {
+          upsertStmt.run(...itemValues(item));
+          if (existing.has(item.id)) updated += 1;
+          else {
+            existing.add(item.id);
+            addedItems.push(item);
+          }
         }
       });
-      return { added, updated };
+      return { added: addedItems.length, updated, addedItems };
     },
 
     getItem(id) {
@@ -467,7 +607,7 @@ export function createRepository(file: string): Repository {
         .map(rowToItem);
     },
 
-    browse(query) {
+    browse(query, workKeys) {
       const search = [...new Set(searchWords(query.search ?? ''))].join(' ');
       const videoSearch = Boolean(search) && (!query.section || ['movie', 'tv', 'anime'].includes(query.section));
       const group = videoSearch && query.group !== 'series' ? 'catalog' : (query.group ?? 'item');
@@ -490,6 +630,10 @@ export function createRepository(file: string): Repository {
       if (query.workKey) {
         scope.push('work_key = ?');
         scopeParams.push(query.workKey);
+      }
+      if (workKeys) {
+        scope.push('work_key IN (SELECT value FROM json_each(?))');
+        scopeParams.push(JSON.stringify(workKeys));
       }
       if (group === 'series') scope.push('series_key IS NOT NULL');
       // 首页的片库独立于音乐和照片分区。

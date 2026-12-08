@@ -164,7 +164,34 @@ h1[tabindex]:focus, .catalog-results:focus { outline: none; }
 }
 .topbar__title { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--secondary); font-weight: 620; white-space: nowrap; }
 .topbar__title .icon { color: var(--muted); width: 16px; height: 16px; }
-.topbar__spacer { flex: 1 0 0; }
+.topbar__spacer { flex: 1 1 0; min-width: 0; }
+.topbar__spacer:has(.topbar-playback) { flex-basis: 275px; }
+.topbar-playback {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  max-width: 620px;
+  padding: 5px 7px 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--panel);
+}
+.topbar-playback__program { display: grid; flex: 1 1 auto; min-width: 0; line-height: 1.35; }
+.topbar-playback__program > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar-playback__program span { color: var(--muted); font-size: 12px; }
+.topbar-playback__actions { display: flex; flex: 0 0 auto; gap: 5px; }
+.topbar-playback__actions .btn { padding-inline: 8px; }
+.topbar-playback__actions .btn:first-child { color: var(--accent-light); }
+@media (max-width: 880px) {
+  .topbar:has(.topbar-playback) { flex-wrap: wrap; }
+  .topbar:has(.topbar-playback) .topbar__spacer { order: 2; flex: 1 0 100%; }
+  .topbar:has(.topbar-playback) .catalog-search { margin-inline-start: auto; }
+}
+@media (max-width: 480px) {
+  .topbar-playback { flex-wrap: wrap; }
+  .topbar-playback__program { flex-basis: 100%; }
+  .topbar-playback__actions .icon { display: none; }
+}
 .catalog-search { position: relative; display: flex; align-items: center; min-width: 0; }
 .catalog-search > .icon { position: absolute; inset-inline-start: 12px; z-index: 1; color: var(--muted); pointer-events: none; }
 .catalog-search:focus-within > .icon { color: var(--accent); }

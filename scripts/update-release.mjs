@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { collectReleaseAssets, GitHubReleases, windowsExecutables } from './release-assets.mjs';
-import { buildWindows, compareVersions, maintainLocalRelease, versionParts, withReleaseLock } from './pack-windows.mjs';
+import { collectReleaseAssets, GitHubReleases } from './release-assets.mjs';
+import { buildWindows, compareVersions, localReleaseTags, maintainLocalRelease, versionParts, withReleaseLock } from './pack-windows.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const releaseDir = join(root, 'release');
@@ -29,41 +29,45 @@ function run(command, args, capture = false) {
 const git = (...args) => run('git', args, true);
 const npm = (...args) => run(process.execPath, [process.env.npm_execpath, ...args]);
 
-function nextPatch(current, tags) {
+function latestVersion(current, tags) {
   let latest = versionParts(current);
   for (const tag of tags) {
     const candidate = versionParts(tag);
     if (candidate && compareVersions(candidate, latest) > 0) latest = candidate;
   }
-  const [major, minor, patch] = latest;
+  return latest;
+}
+
+function nextPatch(current, tags) {
+  const [major, minor, patch] = latestVersion(current, tags);
   return `${major}.${minor}.${patch + 1n}`;
 }
 
 function removeVersionOutput(output) {
-  if (lstatSync(output).isSymbolicLink() || realpathSync(output) !== output) {
+  if (dirname(output) !== realpathSync(releaseDir) || !lstatSync(output).isDirectory() || realpathSync(output) !== output) {
     throw new Error(`无法安全清理 ${output}`);
   }
   rmSync(output, { recursive: true, force: true });
 }
 
-function packageWindows(version, productName) {
-  const output = join(realpathSync(releaseDir), `v${version}`);
-  const hadOutput = existsSync(output);
-  if (hadOutput && realpathSync(output) !== output) throw new Error(`无法安全写入 ${output}`);
+function packageLocal(version, productName) {
+  const tag = `v${version}`;
+  const output = join(realpathSync(releaseDir), tag);
+  if (lstatSync(output, { throwIfNoEntry: false })) throw new Error(`版本目录已存在：${output}`);
   npm('run', 'typecheck');
   try {
+    run('powershell.exe', ['-NoProfile', '-File', join(root, 'scripts', 'build-android.ps1'),
+      '-OutputDirectory', join(output, 'android')]);
     buildWindows(['--publish=never', `--config.extraMetadata.version=${version}`,
       `--config.directories.output=${output}`]);
     npm('test');
-    for (const name of windowsExecutables(version, productName)) {
-      if (!existsSync(join(output, name))) throw new Error(`缺少打包产物 ${name}`);
-    }
+    collectReleaseAssets(releaseDir, tag, productName, { requireWindows: true, requireAndroid: true });
+    maintainLocalRelease(releaseDir, version, productName, { includeAndroid: true });
   } catch (error) {
-    if (!hadOutput && existsSync(output)) removeVersionOutput(output);
+    if (existsSync(output)) removeVersionOutput(output);
     throw error;
   }
-  maintainLocalRelease(releaseDir, version, productName);
-  console.log(`[update] Windows 安装包和便携版已生成：${output}`);
+  return collectReleaseAssets(releaseDir, tag, productName, { requireWindows: true, requireAndroid: true });
 }
 
 function pushGit(args) {
@@ -126,10 +130,17 @@ function printAssets(assets) {
 
 async function update(pkg, options) {
   const tag = options.tag ?? `v${pkg.version}`;
-  if (options['package-only']) return packageWindows(pkg.version, pkg.productName);
+  if (options['package-only']) {
+    const tags = git('tag', '--list').split('\n');
+    const version = nextPatch(pkg.version, [...tags, ...localReleaseTags(releaseDir)]);
+    const files = packageLocal(version, pkg.productName);
+    printAssets(files);
+    return;
+  }
   if (options['list-assets']) {
-    const assets = collectReleaseAssets(releaseDir, tag, pkg.productName);
-    if (!assets.length) console.log(`[update] 本地没有找到 ${tag} 的发布附件。`);
+    const previewTag = options.tag ?? 'v' + latestVersion(pkg.version, localReleaseTags(releaseDir)).join('.');
+    const assets = collectReleaseAssets(releaseDir, previewTag, pkg.productName);
+    if (!assets.length) console.log(`[update] 本地没有找到 ${previewTag} 的发布附件。`);
     return printAssets(assets);
   }
 
@@ -193,20 +204,19 @@ async function update(pkg, options) {
     if (pending && (pending.tag !== tag || pending.repo !== repo || pending.branch !== branch)) throw new Error('待发布版本与当前版本、分支或仓库不一致');
     if (!localTags.includes(tag)) throw new Error(`待发布的本地标签 ${tag} 不存在`);
     console.log(`[update] 继续发布已提交的 ${tag}。`);
-    return publish(tag, collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true }));
+    return publish(tag, collectReleaseAssets(releaseDir, tag, pkg.productName, { requireWindows: true, requireAndroid: true }));
   }
 
   git('var', 'GIT_AUTHOR_IDENT');
   git('var', 'GIT_COMMITTER_IDENT');
   const remoteTags = [...remoteRefs.keys()].filter((ref) => ref.startsWith('refs/tags/'))
     .map((ref) => ref.slice('refs/tags/'.length));
-  const version = nextPatch(pkg.version, [...localTags, ...remoteTags]);
+  const version = nextPatch(pkg.version, [...localTags, ...remoteTags, ...localReleaseTags(releaseDir)]);
   const nextTag = `v${version}`;
   console.log(`[update] 准备发布 ${nextTag} 到 ${repo} 的 ${branch} 分支`);
   collectReleaseAssets(releaseDir, nextTag, pkg.productName);
   run('git', ['status', '--short']);
-  packageWindows(version, pkg.productName);
-  const assets = collectReleaseAssets(releaseDir, nextTag, pkg.productName, { requireWindows: true });
+  const assets = packageLocal(version, pkg.productName);
   npm('version', version, '--no-git-tag-version', '--ignore-scripts');
   run('git', ['add', '--all']);
   run('git', ['commit', '-m', `release: ${nextTag}`]);
@@ -224,10 +234,10 @@ try {
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('npm run update                                   打包 Windows，发布所有本地平台软件包');
+    console.log('npm run update                                   构建 Android 和 Windows、同步 desktop 并发布');
     console.log('npm run update -- --list-assets [--tag v0.1.4]    预览本地发布附件');
     console.log('npm run update -- --assets-only [--tag v0.1.4]    为已发布版本补传平台软件包');
-    console.log('npm run update -- --package-only   为当前版本生成 Windows 安装包和便携版');
+    console.log('npm run update -- --package-only                  本地构建下一版 Android 和 Windows、同步 desktop');
     console.log('npm run update -- --reauth-on-workflow-error   工作流写入被拒绝时重新授权并重试');
   } else {
     const modes = ['package-only', 'list-assets', 'assets-only'].filter((key) => values[key]);

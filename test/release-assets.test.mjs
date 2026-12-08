@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { collectReleaseAssets, GitHubReleases } from '../scripts/release-assets.mjs';
-import { maintainLocalRelease } from '../scripts/pack-windows.mjs';
+import { localReleaseTags, maintainLocalRelease } from '../scripts/pack-windows.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'nebula-release-'));
@@ -51,28 +51,38 @@ test('Release 按平台收集多种版本，跳过旧目录和解包目录', (t)
   assert.throws(() => collectReleaseAssets(root, 'v0.1.5', 'Nebula'), /附件重名/);
 });
 
-test('完整打包后更新固定的桌面目录，并只保留最新的版本目录', (t) => {
+test('完整更新同步两个独立端，并保留前两个版本目录', (t) => {
   const { root, file } = fixture(t);
-  const android = file('android/Nebula-Android.apk');
-  const desktop = 'desktop/Nebula.exe';
+  const apk = 'Nebula-Android.apk';
+  const activeApk = file('android/' + apk);
+  const previousInstaller = file('v0.1.7/Nebula-0.1.7-x64.exe');
+  const latestInstaller = file('v0.1.8/Nebula-0.1.8-x64.exe');
+  const desktop = file('desktop/Nebula.exe');
+  const win = 'v0.1.9/win-unpacked/Nebula.exe';
   for (const path of [
-    desktop,
+    win,
+    'v0.1.9/win-unpacked/resources/app.asar',
     'v0.1.9/Nebula-0.1.9-x64.exe',
-    '.desktop-previous-123/Nebula.exe',
-    'v0.1.10/win-unpacked/Nebula.exe',
-    'v0.1.10/win-unpacked/resources/app.asar',
-    'v0.1.10/Nebula-0.1.10-x64.exe',
+    'v0.1.9/Nebula-0.1.9-portable.exe',
   ]) file(path);
 
-  assert.throws(() => maintainLocalRelease(root, '0.1.10', 'Nebula'), /缺少打包产物/);
-  assert.equal(readFileSync(join(root, desktop), 'utf8'), desktop);
-  assert.ok(readdirSync(root).includes('v0.1.9'));
+  const requirements = { requireWindows: true, requireAndroid: true };
+  assert.throws(() => collectReleaseAssets(root, 'v0.1.9', 'Nebula', requirements), /缺少本次发布的 Android/);
+  assert.equal(readFileSync(desktop, 'utf8'), 'desktop/Nebula.exe');
 
-  file('v0.1.10/Nebula-0.1.10-portable.exe');
-  maintainLocalRelease(root, '0.1.10', 'Nebula');
-  assert.deepEqual(readdirSync(root).sort(), ['android', 'desktop', 'v0.1.10']);
-  assert.equal(readFileSync(join(root, desktop), 'utf8'), 'v0.1.10/win-unpacked/Nebula.exe');
-  assert.equal(readFileSync(android, 'utf8'), 'android/Nebula-Android.apk');
+  const archivedApk = file('v0.1.9/android/' + apk);
+  maintainLocalRelease(root, '0.1.9', 'Nebula', { includeAndroid: true });
+  assert.deepEqual(readdirSync(root).sort(), ['android', 'desktop', 'v0.1.7', 'v0.1.8', 'v0.1.9']);
+  assert.deepEqual(localReleaseTags(root).sort(), ['v0.1.7', 'v0.1.8', 'v0.1.9']);
+  assert.equal(readFileSync(desktop, 'utf8'), win);
+  assert.equal(readFileSync(activeApk, 'utf8'), readFileSync(archivedApk, 'utf8'));
+  assert.equal(readFileSync(previousInstaller, 'utf8'), 'v0.1.7/Nebula-0.1.7-x64.exe');
+  assert.equal(readFileSync(latestInstaller, 'utf8'), 'v0.1.8/Nebula-0.1.8-x64.exe');
+
+  writeFileSync(activeApk, 'future APK');
+  const files = collectReleaseAssets(root, 'v0.1.9', 'Nebula', requirements);
+  assert.equal(files.find((entry) => entry.name === apk).path, archivedApk);
+  assert.equal(files.filter((entry) => entry.name === apk).length, 1);
 });
 
 test('上传失败保留草稿，重试复用已校验附件，完整后公开', async (t) => {

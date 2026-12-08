@@ -90,7 +90,7 @@ export function LivePage({ desktop, videoRef, player, playerCmd, onStart, onStop
   ) => {
     const playbackEngine = channel && desktop ? 'mpv' : engine;
     const attempt = ++request.current;
-    if (active?.engine === 'mpv') onStop();
+    if (active?.engine === 'mpv' || playbackEngine === 'chromium') onStop();
     const id = 'live:' + crypto.randomUUID();
     setError('');
     setNativeState('正在连接');

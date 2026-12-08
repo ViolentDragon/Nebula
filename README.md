@@ -78,13 +78,14 @@ Android 客户端位于 `android/`，使用原生 Activity、SurfaceView 和 Med
 
 ### 一键打包和发布
 
-在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本计算下一个补丁版本，本地构建并验证 Windows 安装版和便携版，把版本文件及 Git 未忽略的工作区变更提交到当前分支，再一起推送分支和标签。软件包上传到同一个 GitHub Release，逐个校验后公开。遇到上传失败时，重跑可继续发布同一标签。
+在 Windows 双击 `update-release.cmd` 或运行 `npm run update`。脚本按已有标签和本地版本目录选取下一个版本，从当前源码构建并验证 Android 与 Windows 软件包。验证通过后同步本地目录，再提交、推送并发布 GitHub Release。上传失败可重跑，同一标签继续使用该版本的 APK。
 
-- Android 安装包更新到 `release/android/`。其他平台附件放到当次发布的 `release/v版本号/` 或其中的平台子目录。不同架构或版本使用不同文件名，应用自己的版本号随安装包保留。
-- `update-release.cmd --list-assets` 可查看当前版本的本地附件，添加 `--tag v0.1.4` 可指定版本。旧版本目录和用于本机运行的 `release/desktop/` 不参与收集。
-- `update-release.cmd --assets-only --tag v0.1.4` 给已发布版本补传其他平台的附件。已经上传且 SHA-256 相同的文件会跳过，同名但内容不同的附件需要用新文件名发布。
-- `update-release.cmd --package-only` 生成当前版本的 Windows 软件包。完整的 Windows 打包成功后会同步 `release/desktop/`，并清理较旧的版本目录与历史备份目录。`npm run deploy` 将快捷方式指向 `release/desktop/`。Windows GitHub Actions 工作流可手动运行，给现有标签构建 Windows 版。
-- 发布使用已有的 HTTPS GitHub Git 凭据，也可通过 `GH_TOKEN` 指定拥有目标仓库内容写入权限的令牌。首次推送工作流文件还需要工作流写入权限。
+- `release/android/` 保存当前签名 APK，`release/desktop/` 保存同次构建的 Windows 桌面运行版。快捷方式指向 `release/desktop/Nebula.exe`。
+- `release/v版本号/` 保存当次的 Windows 安装版、便携版、解包目录和 `android/Nebula-Android.apk`。历史版本目录继续保留。Android 应用版本与版本代码由 `android/app/build.gradle` 管理，Windows 版本由本次发布编号确定。
+- `update-release.cmd --package-only` 本地构建下一版并同步上述目录。`update-release.cmd --list-assets --tag v0.1.9` 可预览指定版本的附件。Windows GitHub Actions 可手动构建和检查现有标签的 Windows 包。
+- `update-release.cmd --assets-only --tag v0.1.9` 给已发布版本补传平台附件。已上传且 SHA-256 一致的文件会跳过，同名但内容不同的文件需要使用不同名称。其他平台包可放在当次版本目录或对应的平台子目录。
+- 完整构建需要 JDK 17 及以上。Android 的 `android.jar`、`aapt2.exe`、`r8.jar`、`apksig.jar`、`zxing-core.jar` 放在 `android/.build/tools/`，也可用 `NEBULA_ANDROID_TOOLS` 指定同结构的工具目录。
+- 发布使用已有的 HTTPS GitHub Git 凭据，也可用 `GH_TOKEN` 指定有目标仓库内容写入权限的令牌。修改工作流时，推送凭据还需要工作流写入权限。
 
 ### 内置 mpv
 

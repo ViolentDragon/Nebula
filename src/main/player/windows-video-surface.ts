@@ -3,6 +3,7 @@ import type { VideoSurfaceBounds } from '../../shared/types';
 
 const user32 = load('user32.dll');
 const controls = load('comctl32.dll');
+const gdi = load('gdi32.dll');
 const subclassProc = proto('intptr_t __stdcall NebulaSurfaceProc(uintptr_t, uint32_t, uintptr_t, intptr_t, uintptr_t, uintptr_t)');
 const setWindowSubclass = controls.func('int __stdcall SetWindowSubclass(uintptr_t, NebulaSurfaceProc *, uintptr_t, uintptr_t)');
 const removeWindowSubclass = controls.func('int __stdcall RemoveWindowSubclass(uintptr_t, NebulaSurfaceProc *, uintptr_t)');
@@ -12,6 +13,9 @@ const createWindow = user32.func('uintptr_t __stdcall CreateWindowExW(uint32_t, 
 const getClientRect = user32.func('int __stdcall GetClientRect(uintptr_t, _Out_ NebulaClientRect *)');
 const setWindowPos = user32.func('int __stdcall SetWindowPos(uintptr_t, uintptr_t, int, int, int, int, uint32_t)');
 const showWindow = user32.func('int __stdcall ShowWindow(uintptr_t, int)');
+const setWindowRgn = user32.func('int __stdcall SetWindowRgn(uintptr_t, uintptr_t, int)');
+const createRectRgn = gdi.func('uintptr_t __stdcall CreateRectRgn(int, int, int, int)');
+const deleteObject = gdi.func('int __stdcall DeleteObject(uintptr_t)');
 
 const WS_CHILD = 0x40000000;
 const WS_CLIPCHILDREN = 0x02000000;
@@ -32,6 +36,7 @@ export class WindowsVideoSurface {
   private readonly parent: bigint;
   private readonly hwnd: number | bigint;
   private geometry: string | null = null;
+  private clip: string | null = null;
 
   constructor(nativeHandle: Buffer, onInput: (code: SurfaceInput) => void) {
     this.parent = nativeHandle.readBigUInt64LE();
@@ -72,22 +77,36 @@ export class WindowsVideoSurface {
     if (!setWindowSubclass(this.hwnd, callback, 1, 0)) unregister(callback);
   }
 
-  show(bounds: VideoSurfaceBounds): void {
+  show(bounds: VideoSurfaceBounds, overlayTop: number | null = null): void {
     const rect = { left: 0, top: 0, right: 0, bottom: 0 };
     if (!getClientRect(this.parent, rect)) return;
-    const { x, y, width, height, scale } = bounds;
+    const { x, y, scale } = bounds;
     const left = Math.max(0, Math.round(x * scale));
     const top = Math.max(0, Math.round(y * scale));
-    const right = Math.min(rect.right, Math.round((x + width) * scale));
-    const bottom = Math.min(rect.bottom, Math.round((y + height) * scale));
+    const right = Math.min(rect.right, Math.round((x + bounds.width) * scale));
+    const bottom = Math.min(rect.bottom, Math.round((y + bounds.height) * scale));
     if (right <= left || bottom <= top) {
       this.hide();
       return;
     }
+    const width = right - left;
+    const height = bottom - top;
     const geometry = [left, top, right, bottom].join(',');
-    if (geometry === this.geometry) return;
-    if (setWindowPos(this.hwnd, 0, left, top, right - left, bottom - top, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+    if (geometry !== this.geometry) {
+      if (!setWindowPos(this.hwnd, 0, left, top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) return;
       this.geometry = geometry;
+    }
+    // Clip the native window where Chromium draws the controls, keeping mpv's viewport at full size.
+    const visibleHeight = overlayTop === null ? height
+      : Math.max(0, Math.min(height, Math.floor(overlayTop * bounds.scale) - top));
+    const clip = visibleHeight < height ? width + ',' + visibleHeight : null;
+    if (clip === this.clip) return;
+    const region = clip === null ? 0 : createRectRgn(0, 0, width, visibleHeight);
+    if (clip !== null && !region) return;
+    if (setWindowRgn(this.hwnd, region, 1)) {
+      this.clip = clip; // Windows owns the region after a successful call.
+    } else if (region) {
+      deleteObject(region);
     }
   }
 

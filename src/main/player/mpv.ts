@@ -566,16 +566,26 @@ export class MpvController extends EventEmitter {
     return this.enhancementWork;
   }
 
-  async replaceSource(media: Pick<PlaybackTarget, 'url' | 'headers' | 'hlsBitrate'>, signal: AbortSignal): Promise<void> {
-    const { status, position } = this.state;
-    if (!this.lastTarget || this.lastTarget.live || (status !== 'playing' && status !== 'paused')) {
+  async replaceSource(
+    media: Pick<PlaybackTarget, 'url' | 'headers' | 'hlsBitrate'>,
+    signal: AbortSignal,
+    { startAt = this.state.position, restoreOnFailure = true }: { startAt?: number; restoreOnFailure?: boolean } = {},
+  ): Promise<void> {
+    const { status } = this.state;
+    const canRestore = status === 'playing' || status === 'paused';
+    if (!this.lastTarget || this.lastTarget.live || (!canRestore && status !== 'loading' && status !== 'error')) {
       throw new Error('当前视频未在播放');
     }
-    const previous = { ...this.lastTarget, startAt: Math.max(0, position) };
+    const previous = { ...this.lastTarget, startAt: Math.max(0, startAt) };
     signal.throwIfAborted();
     await this.play({ ...previous, ...media, hlsBitrate: media.hlsBitrate }, true);
     if (await this.waitForReplacement(signal)) return;
     signal.throwIfAborted();
+    if (!restoreOnFailure || !canRestore) {
+      const error = '备用片源加载失败';
+      this.patch({ status: 'error', error });
+      throw new Error(error);
+    }
     await this.play(previous, true);
     if (!await this.waitForReplacement(signal)) {
       signal.throwIfAborted();
@@ -596,8 +606,8 @@ export class MpvController extends EventEmitter {
       const check = () => {
         const { status } = this.state;
         if (signal.aborted) return finish(false);
-        if (status === 'playing' || status === 'paused' || status === 'ended') finish(true);
-        if (status === 'error' || status === 'idle') finish(false);
+        if (status === 'playing' || status === 'paused') finish(true);
+        if (status === 'error' || status === 'idle' || status === 'ended') finish(false);
       };
       const timer = setTimeout(abort, 9_000);
       this.on('state', check);

@@ -57,6 +57,17 @@
 .row .input { flex: 1; min-width: min(160px, 100%); }
 .source-form fieldset, .settings-fields, .engine-field { min-inline-size: 0; margin-inline: 0; padding: 0; border: 0; }
 
+.vod-settings, .vod-settings__sources, .vod-settings__repair { display: grid; gap: 12px; }
+.vod-settings p { margin: 0; }
+.vod-settings__item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; overflow-wrap: anywhere; }
+.vod-settings__item strong { font-size: 17px; }
+.vod-settings small { color: var(--muted); }
+.vod-settings__choices { display: flex; flex-wrap: wrap; gap: 7px; }
+.vod-settings__choices .btn[aria-pressed='true'] { border-color: var(--accent); background: var(--raised); color: var(--ink); opacity: 1; }
+.vod-settings__repair { padding-top: 14px; border-top: 1px solid var(--line-soft); font-variant-numeric: tabular-nums; }
+.vod-settings__metric { display: grid; gap: 6px; }
+.vod-settings__repair progress { width: min(100%, 420px); height: 9px; accent-color: var(--accent); }
+
 /* Settings type scale, slate surfaces, coral selection, and 8px spacing. */
 .online-source > fieldset { margin: 16px 0 0; }
 .online-source legend { color: var(--muted); font-size: 12px; }

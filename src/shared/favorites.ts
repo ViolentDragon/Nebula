@@ -13,6 +13,7 @@ export interface FavoriteEntry {
   groupId: string | null;
   unread: number;
   updatedAt: number | null;
+  artwork?: { id: string; poster: string | null; posterItemId: string | null };
 }
 
 export interface FavoritesState {

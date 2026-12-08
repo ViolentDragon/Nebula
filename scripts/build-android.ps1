@@ -1,10 +1,11 @@
-param(
-  [Parameter(Mandatory = $true)][string]$AndroidJar,
-  [Parameter(Mandatory = $true)][string]$Aapt2,
-  [Parameter(Mandatory = $true)][string]$R8Jar,
-  [Parameter(Mandatory = $true)][string]$ApkSigJar,
-  [Parameter(Mandatory = $true)][string]$ZxingJar,
-  [string]$JavaBin
+﻿param(
+  [string]$AndroidJar,
+  [string]$Aapt2,
+  [string]$R8Jar,
+  [string]$ApkSigJar,
+  [string]$ZxingJar,
+  [string]$JavaBin,
+  [string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,12 +14,22 @@ $android = Join-Path $root 'android'
 $appSource = Join-Path $android 'app\src\main'
 $state = Join-Path $android '.build'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('nebula-apk-' + [guid]::NewGuid().ToString('N'))
-$release = Join-Path $root 'release\android'
-$androidJar = (Resolve-Path -LiteralPath $AndroidJar).Path
-$aapt = (Resolve-Path -LiteralPath $Aapt2).Path
-$r8 = (Resolve-Path -LiteralPath $R8Jar).Path
-$apksig = (Resolve-Path -LiteralPath $ApkSigJar).Path
-$zxing = (Resolve-Path -LiteralPath $ZxingJar).Path
+$release = if ($OutputDirectory) { $OutputDirectory } else { Join-Path $root 'release\android' }
+$tools = if ($env:NEBULA_ANDROID_TOOLS) { $env:NEBULA_ANDROID_TOOLS } else { Join-Path $state 'tools' }
+
+function Find-AndroidTool([string]$Path, [string]$Name) {
+  if (!$Path) { $Path = Join-Path $tools $Name }
+  if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
+    throw "Android build tool missing: $Path. Configure NEBULA_ANDROID_TOOLS or the build-android.ps1 arguments."
+  }
+  (Resolve-Path -LiteralPath $Path).Path
+}
+
+$androidJar = Find-AndroidTool $AndroidJar 'android.jar'
+$aapt = Find-AndroidTool $Aapt2 'aapt2.exe'
+$r8 = Find-AndroidTool $R8Jar 'r8.jar'
+$apksig = Find-AndroidTool $ApkSigJar 'apksig.jar'
+$zxing = Find-AndroidTool $ZxingJar 'zxing-core.jar'
 if ($JavaBin) {
   $java = Join-Path $JavaBin 'java.exe'
   $javac = Join-Path $JavaBin 'javac.exe'

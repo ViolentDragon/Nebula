@@ -26,7 +26,7 @@ export interface ScanOptions {
   maxDepth?: number;
   indexOnly?: boolean;
   onProgress?: (p: ScanProgress) => void;
-  onItemBatch?: (batch: MediaItem[]) => void;
+  onItemBatch?: (batch: MediaItem[], added: MediaItem[]) => void;
   signal?: AbortSignal;
 }
 
@@ -232,7 +232,7 @@ export async function scanSource(opts: ScanOptions): Promise<ScanSummary> {
     const res = repo.upsertItems(items);
     added += res.added;
     updated += res.updated;
-    opts.onItemBatch?.(items);
+    opts.onItemBatch?.(items, res.addedItems);
   };
 
   try {

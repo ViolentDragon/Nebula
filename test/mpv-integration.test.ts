@@ -24,6 +24,52 @@ function findSample(): string | null {
   return SAMPLES.find((p) => existsSync(p)) ?? null;
 }
 
+test('Windows 全屏底栏只裁剪原生视频窗口的可见区域，保持窗口尺寸', async (t) => {
+  if (process.platform !== 'win32') return t.skip('需要 Win32 窗口');
+  const [{ load, struct }, { WindowsVideoSurface }] = await Promise.all([
+    import('koffi'), import('../src/main/player/windows-video-surface'),
+  ]);
+  const user32 = load('user32.dll');
+  const createWindow = user32.func('uintptr_t __stdcall CreateWindowExW(uint32_t, str16, str16, uint32_t, int, int, int, int, uintptr_t, uintptr_t, uintptr_t, uintptr_t)');
+  const destroyWindow = user32.func('int __stdcall DestroyWindow(uintptr_t)');
+  struct('NebulaTestRect', { left: 'int32', top: 'int32', right: 'int32', bottom: 'int32' });
+  const getWindowRect = user32.func('int __stdcall GetWindowRect(uintptr_t, _Out_ NebulaTestRect *)');
+  const getRegionBox = user32.func('int __stdcall GetWindowRgnBox(uintptr_t, _Out_ NebulaTestRect *)');
+  const parent = createWindow(0, 'Static', '', 0x80000000, 0, 0, 800, 600, 0, 0, 0, 0);
+  assert.ok(parent);
+  try {
+    const handle = Buffer.alloc(8);
+    handle.writeBigUInt64LE(BigInt(parent));
+    const surface = new WindowsVideoSurface(handle, () => undefined);
+    const child = BigInt(surface.wid);
+    const bounds = { x: 10, y: 20, width: 320, height: 180, scale: 1.25 };
+    const rect = () => ({ left: 0, top: 0, right: 0, bottom: 0 });
+    surface.show(bounds);
+    const original = rect();
+    assert.ok(getWindowRect(child, original));
+    assert.equal(original.right - original.left, 400);
+    assert.equal(original.bottom - original.top, 225);
+
+    for (const panelTop of [120, 96, 120]) {
+      surface.show(bounds, panelTop);
+      const visible = rect();
+      assert.equal(getRegionBox(child, visible), 2);
+      assert.deepEqual(visible, { left: 0, top: 0, right: 400, bottom: Math.floor(panelTop * 1.25) - 25 });
+      const actual = rect();
+      assert.ok(getWindowRect(child, actual));
+      assert.deepEqual(actual, original);
+    }
+
+    surface.show(bounds);
+    assert.equal(getRegionBox(child, rect()), 0);
+    const restored = rect();
+    assert.ok(getWindowRect(child, restored));
+    assert.deepEqual(restored, original);
+  } finally {
+    destroyWindow(parent);
+  }
+});
+
 test('真实 mpv：跳过片头黑屏并截取第一张有画面的帧', async (t) => {
   if (!existsSync(MPV)) return t.skip('缺少 mpv');
   const red = 'av://lavfi:color=c=red:s=64x64:r=1:d=1';
@@ -289,7 +335,7 @@ test('真实 mpv：打开不存在的文件应进入 error 而不是挂死', asy
   }
 });
 
-test('真实 mpv：切换同集片源保留暂停位置，备用线路打不开时恢复原线路', async (t) => {
+test('真实 mpv：切换同集片源保留暂停位置，支持从失败线路续播', async (t) => {
   const sample = findSample();
   if (!sample || !existsSync(MPV)) return t.skip('缺少测试视频或 mpv');
   const dir = mkdtempSync(join(tmpdir(), 'nebula-mpv-route-'));
@@ -313,8 +359,16 @@ test('真实 mpv：切换同集片源保留暂停位置，备用线路打不开�
     assert.equal(player.getState().itemId, 'same-episode');
     assert.equal(player.getState().status, 'paused');
     assert.ok(Math.abs(player.getState().position - position) < 0.5);
-    await assert.rejects(() => player.replaceSource({ url: join(dir, 'missing.mp4'), headers: {} },
-      AbortSignal.timeout(20_000)), /已恢复原片源/);
+    const missing = { url: join(dir, 'missing.mp4'), headers: {} };
+    await assert.rejects(() => player.replaceSource(missing, AbortSignal.timeout(20_000)), /已恢复原片源/);
+    assert.equal(player.getState().itemId, 'same-episode');
+    assert.equal(player.getState().status, 'paused');
+    assert.ok(Math.abs(player.getState().position - position) < 0.5);
+
+    const recovery = { startAt: position, restoreOnFailure: false };
+    await assert.rejects(() => player.replaceSource(missing, AbortSignal.timeout(15_000), recovery), /备用片源加载失败/);
+    assert.equal(player.getState().status, 'error');
+    await player.replaceSource({ url: first, headers: {} }, AbortSignal.timeout(15_000), recovery);
     assert.equal(player.getState().itemId, 'same-episode');
     assert.equal(player.getState().status, 'paused');
     assert.ok(Math.abs(player.getState().position - position) < 0.5);
