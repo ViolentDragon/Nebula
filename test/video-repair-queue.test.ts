@@ -13,6 +13,7 @@ import { scanSource } from '../src/main/scan/scanner';
 import { OnlineVideoProvider } from '../src/main/sources/online-video';
 import { createRepository } from '../src/main/db';
 import { VideoRepairQueue } from '../src/main/player/video-repair-queue';
+import { VodTaskPool } from '../src/main/vod-task-pool';
 
 const source: StorageSource = {
   id: 'vod', kind: 'online', name: '测试片源', enabled: true,
@@ -183,7 +184,7 @@ test('播放中的分集优先完成 4K，再排入同一作品的未处理分�
       }
       if (id === first.id) throw new Error('测试片源不可用');
       return null;
-    });
+    }, new VodTaskPool(1));
   try {
     repo.queueVideoRepair(other.id, '2k');
     queue.start();
@@ -278,6 +279,60 @@ test('应用重开后恢复当前集 4K 任务并继续排入其余分集', asyn
   }
 });
 
+test('片源核验和视频修复合计最多同时处理 10 个分集，空出名额后自动补位', async () => {
+  const repo = createRepository(':memory:');
+  const repairSource = { ...source, id: 'repair-source' };
+  const checks = Array.from({ length: 6 }, (_, index) => episode('check-' + index, index + 1, 1, '核验'));
+  const repairs = Array.from({ length: 6 }, (_, index) => ({
+    ...episode('repair-' + index, index + 1, 1, '修复'), sourceId: repairSource.id,
+  }));
+  repo.insertSources([source, repairSource]);
+  repo.upsertItems([...checks, ...repairs]);
+  for (const [index, item] of repairs.entries()) repo.queueVideoRepair(item.id, index % 2 ? '2k' : '4k');
+
+  const pool = new VodTaskPool();
+  const checkReleases: Array<() => void> = [];
+  const repairReleases: Array<() => void> = [];
+  const hold = (releases: Array<() => void>) => new Promise<void>((resolve) => { releases.push(resolve); });
+  const errors: unknown[] = [];
+  const fetcher: typeof fetch = async () => assert.fail('原生 4K 无须查询目录');
+  const provider = new OnlineVideoProvider(source.config as OnlineSourceConfig, source.name, fetcher, async () => {
+    await hold(checkReleases);
+    return { width: 3840, height: 2160 };
+  });
+  const scraper = new VodLibraryScraper(repo, () => provider, fetcher, () => {}, (error) => errors.push(error), pool);
+  const queue = new VideoRepairQueue(repo, tools, () => '.', media, () => {}, (error) => errors.push(error),
+    async () => { await hold(repairReleases); return null; }, pool);
+  try {
+    scraper.enqueue(source.id);
+    await waitFor(() => checkReleases.length + repairReleases.length === 10);
+    assert.equal(pool.running, 10);
+    assert.equal(scraper.getWorkActivity().activeItemIds.length, 5);
+    assert.equal(queue.getActiveRepairs().length, 5);
+    assert.deepEqual(new Set(queue.getActiveRepairs().map(({ target }) => target)), new Set(['2k', '4k']));
+
+    checkReleases[0]!();
+    await waitFor(() => checkReleases.length === 6);
+    assert.equal(pool.running, 10);
+    assert.equal(checks.filter(({ id }) => repo.getVodQuality(id)).length, 1);
+
+    repairReleases[0]!();
+    await waitFor(() => repairReleases.length === 6);
+    assert.equal(pool.running, 10);
+    [...checkReleases, ...repairReleases].forEach((release) => release());
+    await waitFor(() => pool.running === 0);
+    assert.ok(checks.every(({ id }) => repo.getVodQuality(id)));
+    assert.ok(repairs.every(({ id }) => repo.listVideoRepairs(id)[0]?.status === 'native'));
+    assert.deepEqual(errors, []);
+  } finally {
+    scraper.cancel();
+    queue.dispose();
+    [...checkReleases, ...repairReleases].forEach((release) => release());
+    await waitFor(() => pool.running === 0);
+    repo.close();
+  }
+});
+
 test('播放集的高清核验可以打断后台慢探测，暂停任务随后继续', async () => {
   const repo = createRepository(':memory:');
   repo.insertSource(source);
@@ -297,7 +352,7 @@ test('播放集的高清核验可以打断后台慢探测，暂停任务随后�
       return { width: 3840, height: 2160 };
     });
   const scraper = new VodLibraryScraper(repo, () => provider, fetcher,
-    (itemId) => completed.push(itemId), (error) => assert.fail(String(error)));
+    (itemId) => completed.push(itemId), (error) => assert.fail(String(error)), new VodTaskPool(1));
   try {
     scraper.enqueue(source.id);
     await waitFor(() => started.length === 1);
@@ -357,7 +412,7 @@ test('当前集的 4K 完成后先做同一集的 2K，再处理其他分集', a
       started.push(id + ':' + target);
       if (id === current.id && target === '4k') await waitForCurrent;
       return null;
-    });
+    }, new VodTaskPool(1));
   try {
     queue.enqueuePlayback(current);
     queue.enqueue(current.id, '2k');

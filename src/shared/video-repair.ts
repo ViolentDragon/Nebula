@@ -1,3 +1,4 @@
+export const MAX_CONCURRENT_VOD_TASKS = 10;
 export const VIDEO_REPAIR_TARGETS = ['2k', '4k'] as const;
 export type VideoRepairTarget = typeof VIDEO_REPAIR_TARGETS[number];
 export type AutomaticVideoRepair = 'off' | VideoRepairTarget | 'both';
@@ -46,13 +47,19 @@ export interface VodWorkTask {
   completed: number;
   failed: number;
   updatedAt: number;
-  activeRepair?: { season: number | null; episode: number | null; progress: VideoRepairProgress };
+  activeRepairs?: Array<Pick<VideoRepairEpisodeStatus, 'itemId' | 'season' | 'episode'> & { progress: VideoRepairProgress }>;
 }
 
 export interface VodWorkActivity {
   workKey: string;
   title: string;
   tasks: VodWorkTask[];
+}
+
+export interface VodWorkOverviewState {
+  works: VodWorkActivity[];
+  running: number;
+  limit: number;
 }
 
 export function repairSourceId(target: VideoRepairTarget): string {

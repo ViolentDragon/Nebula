@@ -1,21 +1,32 @@
-import { load, pointer, proto, register, struct, unregister } from 'koffi';
 import type { VideoSurfaceBounds } from '../../shared/types';
 
-const user32 = load('user32.dll');
-const controls = load('comctl32.dll');
-const gdi = load('gdi32.dll');
-const subclassProc = proto('intptr_t __stdcall NebulaSurfaceProc(uintptr_t, uint32_t, uintptr_t, intptr_t, uintptr_t, uintptr_t)');
-const setWindowSubclass = controls.func('int __stdcall SetWindowSubclass(uintptr_t, NebulaSurfaceProc *, uintptr_t, uintptr_t)');
-const removeWindowSubclass = controls.func('int __stdcall RemoveWindowSubclass(uintptr_t, NebulaSurfaceProc *, uintptr_t)');
-const defSubclassProc = controls.func('intptr_t __stdcall DefSubclassProc(uintptr_t, uint32_t, uintptr_t, intptr_t)');
-struct('NebulaClientRect', { left: 'int32', top: 'int32', right: 'int32', bottom: 'int32' });
-const createWindow = user32.func('uintptr_t __stdcall CreateWindowExW(uint32_t, str16, str16, uint32_t, int, int, int, int, uintptr_t, uintptr_t, uintptr_t, uintptr_t)');
-const getClientRect = user32.func('int __stdcall GetClientRect(uintptr_t, _Out_ NebulaClientRect *)');
-const setWindowPos = user32.func('int __stdcall SetWindowPos(uintptr_t, uintptr_t, int, int, int, int, uint32_t)');
-const showWindow = user32.func('int __stdcall ShowWindow(uintptr_t, int)');
-const setWindowRgn = user32.func('int __stdcall SetWindowRgn(uintptr_t, uintptr_t, int)');
-const createRectRgn = gdi.func('uintptr_t __stdcall CreateRectRgn(int, int, int, int)');
-const deleteObject = gdi.func('int __stdcall DeleteObject(uintptr_t)');
+type Koffi = typeof import('koffi');
+let clientRect: ReturnType<Koffi['struct']> | undefined;
+
+function loadWindowsBindings() {
+  const { load, pointer, proto, register, struct, unregister } = require('koffi') as Koffi;
+  const user32 = load('user32.dll');
+  const controls = load('comctl32.dll');
+  const gdi = load('gdi32.dll');
+  clientRect ??= struct('NebulaClientRect', { left: 'int32', top: 'int32', right: 'int32', bottom: 'int32' });
+  const subclassProc = pointer(proto('__stdcall', null, 'intptr_t',
+    ['uintptr_t', 'uint32_t', 'uintptr_t', 'intptr_t', 'uintptr_t', 'uintptr_t']));
+  return {
+    subclassProc, register, unregister,
+    setWindowSubclass: controls.func('__stdcall', 'SetWindowSubclass', 'int', ['uintptr_t', subclassProc, 'uintptr_t', 'uintptr_t']),
+    removeWindowSubclass: controls.func('__stdcall', 'RemoveWindowSubclass', 'int', ['uintptr_t', subclassProc, 'uintptr_t']),
+    defSubclassProc: controls.func('intptr_t __stdcall DefSubclassProc(uintptr_t, uint32_t, uintptr_t, intptr_t)'),
+    createWindow: user32.func('uintptr_t __stdcall CreateWindowExW(uint32_t, str16, str16, uint32_t, int, int, int, int, uintptr_t, uintptr_t, uintptr_t, uintptr_t)'),
+    getClientRect: user32.func('int __stdcall GetClientRect(uintptr_t, _Out_ NebulaClientRect *)'),
+    setWindowPos: user32.func('int __stdcall SetWindowPos(uintptr_t, uintptr_t, int, int, int, int, uint32_t)'),
+    showWindow: user32.func('int __stdcall ShowWindow(uintptr_t, int)'),
+    setWindowRgn: user32.func('int __stdcall SetWindowRgn(uintptr_t, uintptr_t, int)'),
+    createRectRgn: gdi.func('uintptr_t __stdcall CreateRectRgn(int, int, int, int)'),
+    deleteObject: gdi.func('int __stdcall DeleteObject(uintptr_t)'),
+  };
+}
+
+let bindings: ReturnType<typeof loadWindowsBindings> | undefined;
 
 const WS_CHILD = 0x40000000;
 const WS_CLIPCHILDREN = 0x02000000;
@@ -33,15 +44,18 @@ const SWP_SHOWWINDOW = 0x0040;
 
 export class WindowsVideoSurface {
   readonly wid: string;
+  private readonly native: NonNullable<typeof bindings>;
   private readonly parent: bigint;
   private readonly hwnd: number | bigint;
   private geometry: string | null = null;
   private clip: string | null = null;
 
   constructor(nativeHandle: Buffer, onInput: (code: SurfaceInput) => void) {
+    // A failed native load must leave the next playback attempt free to retry.
+    this.native = bindings ??= loadWindowsBindings();
     this.parent = nativeHandle.readBigUInt64LE();
     // mpv reparents its own video window to this child and resizes to fill it.
-    this.hwnd = createWindow(0, 'Static', '', WS_CHILD | WS_CLIPCHILDREN | SS_BLACKRECT | SS_NOTIFY,
+    this.hwnd = this.native.createWindow(0, 'Static', '', WS_CHILD | WS_CLIPCHILDREN | SS_BLACKRECT | SS_NOTIFY,
       0, 0, 1, 1, this.parent, 0, 0, 0);
     if (!this.hwnd) throw new Error('无法创建页面内的视频区域');
     // mpv expects an unsigned 32-bit HWND on Windows.
@@ -50,6 +64,7 @@ export class WindowsVideoSurface {
   }
 
   private listenForInput(onInput: (code: SurfaceInput) => void): void {
+    const { subclassProc, register, unregister, setWindowSubclass, removeWindowSubclass, defSubclassProc } = this.native;
     let pressed = false;
     const dispatch = (code: SurfaceInput) => queueMicrotask(() => onInput(code));
     const callback = register((hwnd: number | bigint, message: number, wParam: number | bigint, lParam: number | bigint) => {
@@ -73,11 +88,12 @@ export class WindowsVideoSurface {
           break;
       }
       return defSubclassProc(hwnd, message, wParam, lParam);
-    }, pointer(subclassProc));
+    }, subclassProc);
     if (!setWindowSubclass(this.hwnd, callback, 1, 0)) unregister(callback);
   }
 
   show(bounds: VideoSurfaceBounds, overlayTop: number | null = null): void {
+    const { getClientRect, setWindowPos, createRectRgn, setWindowRgn, deleteObject } = this.native;
     const rect = { left: 0, top: 0, right: 0, bottom: 0 };
     if (!getClientRect(this.parent, rect)) return;
     const { x, y, scale } = bounds;
@@ -112,7 +128,7 @@ export class WindowsVideoSurface {
 
   hide(): void {
     if (this.geometry === null) return;
-    showWindow(this.hwnd, 0);
+    this.native.showWindow(this.hwnd, 0);
     this.geometry = null;
   }
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { IPC } from '../shared/ipc-contract';
-import { VIDEO_REPAIR_PHASE_LABELS, type VodWorkTask, type VodWorkActivity } from '../shared/video-repair';
+import { VIDEO_REPAIR_PHASE_LABELS, type VodWorkTask, type VodWorkActivity, type VodWorkOverviewState } from '../shared/video-repair';
 import { call } from './ui';
 
 const pageSize = 20;
@@ -23,9 +23,7 @@ function lastUpdate({ tasks }: VodWorkActivity): number {
   return Math.max(...tasks.map(({ updatedAt }) => updatedAt));
 }
 
-function activeEpisodeLabel(task: VodWorkTask): string | null {
-  const active = task.activeRepair;
-  if (!active) return null;
+function activeEpisodeLabel(active: NonNullable<VodWorkTask['activeRepairs']>[number]): string {
   const position = active.episode === null ? ''
     : active.season === 0 ? `特别篇 · 第 ${active.episode} 集 · `
     : `第 ${active.season ?? 1} 季 · 第 ${active.episode} 集 · `;
@@ -36,7 +34,6 @@ function activeEpisodeLabel(task: VodWorkTask): string | null {
 function WorkTask({ task }: { task: VodWorkTask }) {
   const isScrape = task.kind === 'scrape';
   const label = isScrape ? '高清片源核验' : task.kind.toUpperCase() + ' 修复';
-  const details = activeEpisodeLabel(task);
   return <div className="vod-task__line">
     <div className="vod-task__status">
       <strong>{label}</strong>
@@ -47,12 +44,12 @@ function WorkTask({ task }: { task: VodWorkTask }) {
       </small>
     </div>
     <progress max={task.total} value={task.completed} aria-label={label + '的分集完成进度'} />
-    {details ? <small>{details}</small> : null}
+    {task.activeRepairs?.map((active) => <small key={active.itemId}>{activeEpisodeLabel(active)}</small>)}
   </div>;
 }
 
 export function VodWorkOverview() {
-  const [works, setWorks] = useState<VodWorkActivity[] | null>(null);
+  const [overview, setOverview] = useState<VodWorkOverviewState | null>(null);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [filter, setFilter] = useState<Filter>('all');
@@ -63,10 +60,11 @@ export function VodWorkOverview() {
     let timer: number | undefined;
     const poll = async () => {
       try {
-        const data = await call<VodWorkActivity[]>(IPC.vodWorkActivity);
+        const data = await call<VodWorkOverviewState>(IPC.vodWorkActivity);
         if (!alive) return;
-        setWorks(data.sort((a, b) => Number(isActive(b)) - Number(isActive(a))
-          || lastUpdate(b) - lastUpdate(a) || a.title.localeCompare(b.title, 'zh-CN')));
+        const works = data.works.sort((a, b) => Number(isActive(b)) - Number(isActive(a))
+          || lastUpdate(b) - lastUpdate(a) || a.title.localeCompare(b.title, 'zh-CN'));
+        setOverview({ ...data, works });
         setError(false);
       } catch {
         if (!alive) return;
@@ -78,24 +76,27 @@ export function VodWorkOverview() {
     return () => { alive = false; window.clearTimeout(timer); };
   }, [attempt]);
 
-  const all = works ?? [];
+  const all = overview?.works ?? [];
   const active = all.filter(isActive);
   const completed = all.filter(hasCompleted);
   const groups = { all, active, completed };
   const visible = groups[filter];
   return <div className="vod-task-overview">
-    <div className="row" role="group" aria-label="筛选任务状态">
-      {filters.map(([key, label]) => <button key={key} type="button" className="filter-chip" aria-pressed={key === filter}
-        onClick={() => { setFilter(key); setLimit(pageSize); }}>
-        {label}{works ? ' ' + groups[key].length : ''}
-      </button>)}
+    <div className="row vod-task-overview__toolbar">
+      <div className="row" role="group" aria-label="筛选任务状态">
+        {filters.map(([key, label]) => <button key={key} type="button" className="filter-chip" aria-pressed={key === filter}
+          onClick={() => { setFilter(key); setLimit(pageSize); }}>
+          {label}{overview ? ' ' + groups[key].length : ''}
+        </button>)}
+      </div>
+      {overview ? <small>并行任务 {overview.running}/{overview.limit}</small> : null}
     </div>
     {error ? <div className="row" role="status">
       <small>暂时无法刷新任务进度。</small>
       <button type="button" className="btn btn--ghost btn--sm" onClick={() => setAttempt((value) => value + 1)}>重试</button>
     </div> : null}
-    {!works && !error ? <p className="muted" role="status">正在读取任务进度…</p> : null}
-    {works && visible.length === 0 ? <p className="muted" role="status">{
+    {!overview && !error ? <p className="muted" role="status">正在读取任务进度…</p> : null}
+    {overview && visible.length === 0 ? <p className="muted" role="status">{
       filter === 'active' ? '暂无正在处理或排队的剧集。' :
         filter === 'completed' ? '暂无完成记录。' : '暂无片源核验或修复任务。'
     }</p> : null}

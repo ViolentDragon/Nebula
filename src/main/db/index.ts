@@ -259,7 +259,7 @@ export interface Repository {
   restoreOnlineWorks(workKeys: readonly string[]): string[];
   restoreOnlineSourceWorks(sourceId: string): boolean;
   scheduleOnlineQualityRefresh(): void;
-  listVodQualityItems(sourceId: string, retryBefore: number, preferredItemId?: string): MediaItem[];
+  listVodQualityItems(sourceId: string, retryBefore: number, preferredItemId?: string, excludedItems?: readonly string[]): MediaItem[];
   getVodQuality(itemId: string): { checkedAt: number; upgrade: VerifiedVodUpgrade | null } | null;
   saveVodQuality(itemId: string, upgrade: VerifiedVodUpgrade | null): void;
   invalidateVodQuality(itemId: string): void;
@@ -479,12 +479,13 @@ export function createRepository(file: string): Repository {
       });
     },
 
-    listVodQualityItems(sourceId, retryBefore, preferredItemId) {
+    listVodQualityItems(sourceId, retryBefore, preferredItemId, excludedItems = []) {
       return db.prepare(`
         SELECT library_items.* FROM library_items LEFT JOIN vod_quality ON vod_quality.item_id = library_items.id
         WHERE source_id = ? AND missing = 0 AND (checked_at IS NULL OR checked_at < ?)
+          AND library_items.id NOT IN (SELECT value FROM json_each(?))
         ORDER BY (library_items.id = ?) DESC, COALESCE(season, 0) DESC, COALESCE(episode, 0) DESC, added_at DESC LIMIT 2
-      `).all(sourceId, retryBefore, preferredItemId ?? '').map(rowToItem);
+      `).all(sourceId, retryBefore, JSON.stringify(excludedItems), preferredItemId ?? '').map(rowToItem);
     },
 
     getVodQuality(itemId) {
@@ -526,6 +527,12 @@ export function createRepository(file: string): Repository {
         SELECT video_repairs.* FROM video_repairs JOIN library_items AS items ON items.id = item_id
           JOIN sources ON sources.id = items.source_id
         WHERE status = 'queued' AND items.missing = 0 AND sources.enabled = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM video_repairs AS other
+            WHERE other.item_id = video_repairs.item_id
+              AND (other.status = 'running'
+                OR (video_repairs.target = '2k' AND other.target = '4k' AND other.status = 'queued'))
+          )
         ORDER BY (item_id = ?) DESC, (item_id = ? AND target = '4k') DESC,
           video_repairs.priority DESC, video_repairs.updated_at, COALESCE(items.season, 1) DESC, items.episode DESC LIMIT 1
       `).get(preferredItemId ?? '', preferredItemId ?? '');

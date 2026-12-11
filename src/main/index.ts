@@ -51,10 +51,11 @@ import { locateMpv } from './player/locate';
 import { detectExternalPlayers, migrateLegacyCommand, resolveExternalLaunch, splitArgs } from './player/external';
 import { MpvController } from './player/mpv';
 import { VideoRepairQueue } from './player/video-repair-queue';
-import { DEFAULT_AUTOMATIC_VIDEO_REPAIR, repairSourceId, VIDEO_REPAIR_TARGETS, type VideoRepairTarget } from '../shared/video-repair';
+import { VodTaskPool } from './vod-task-pool';
+import { DEFAULT_AUTOMATIC_VIDEO_REPAIR, repairSourceId, VIDEO_REPAIR_TARGETS, type VideoRepairTarget, type VodWorkOverviewState } from '../shared/video-repair';
 import { bundledAnime4kShader, disposeAnime4kShader } from './player/anime4k';
 import type { PlaybackShortcut } from '../shared/playback-shortcuts';
-import type { WindowsVideoSurface } from './player/windows-video-surface';
+import { WindowsVideoSurface } from './player/windows-video-surface';
 import { captureFirstVisibleFrame } from './player/cover';
 import { inspectVideoStream } from './player/probe';
 import { VodLibraryScraper, VOD_QUALITY_MAX_AGE } from './sources/vod-library-scraper';
@@ -85,6 +86,7 @@ interface VodPlaybackSession {
   verifiedRoutes: Map<string, ResolvedMedia>;
   cancel: AbortController;
   scrape: AbortController;
+  scrapeRunning?: AbortSignal;
   manualScrape?: boolean;
   lookup?: Promise<void>;
   routesCheckedAt?: number;
@@ -97,6 +99,7 @@ interface VodPlaybackSession {
 let vodPlayback: VodPlaybackSession | undefined;
 let vodLibrary: VodLibraryScraper | undefined;
 let repairQueue: VideoRepairQueue | undefined;
+const vodTaskPool = new VodTaskPool(undefined, (error) => log('[online] 刮削任务中断', error));
 let playbackWork = Promise.resolve();
 
 function runPlaybackWork<T>(operation: () => Promise<T>): Promise<T> {
@@ -647,15 +650,18 @@ async function ensureController(): Promise<MpvController> {
   if (controller) return controller;
   if (!mpvPath) throw new Error('未找到 mpv，无法内嵌播放。请在设置中指定 mpv.exe 路径，或改用外部播放器。');
   if (process.platform === 'win32' && !videoSurface) {
-    const { WindowsVideoSurface } = await import('./player/windows-video-surface');
     if (!win || win.isDestroyed()) throw new Error('播放窗口已关闭');
-    if (controller) return controller;
     const surfaceWindow = win;
-    videoSurface ??= new WindowsVideoSurface(surfaceWindow.getNativeWindowHandle(), (code) => {
-      if (win !== surfaceWindow || !videoBounds || surfaceWindow.isDestroyed()) return;
-      if (code === 'click') surfaceWindow.webContents.focus();
-      controller?.handleEmbeddedInput(code);
-    });
+    try {
+      videoSurface = new WindowsVideoSurface(surfaceWindow.getNativeWindowHandle(), (code) => {
+        if (win !== surfaceWindow || !videoBounds || surfaceWindow.isDestroyed()) return;
+        if (code === 'click') surfaceWindow.webContents.focus();
+        controller?.handleEmbeddedInput(code);
+      });
+    } catch (error) {
+      log('[player] Windows 内嵌视频窗口初始化失败', error);
+      throw new Error('无法初始化 Windows 内嵌视频窗口，请重试播放。', { cause: error });
+    }
   }
   const c = new MpvController({
     mpvPath,
@@ -902,7 +908,15 @@ function startVodScrape(session: VodPlaybackSession, current: MpvController, ori
   session.scrape = new AbortController();
   session.manualScrape = manual;
   session.quality = { phase: 'searching' };
-  void discoverVodQuality(session, current, original, session.scrape.signal);
+  const signal = session.scrape.signal;
+  void vodTaskPool.run(signal, async () => {
+    session.scrapeRunning = signal;
+    try {
+      await discoverVodQuality(session, current, original, signal);
+    } finally {
+      if (session.scrapeRunning === signal) session.scrapeRunning = undefined;
+    }
+  }).catch((error) => { if (!signal.aborted) log('[online] 高清线路核验未完成', error); });
 }
 
 function cancelVodScrape(session: VodPlaybackSession, current: MpvController): boolean {
@@ -1694,19 +1708,23 @@ function registerIpc(): void {
   });
 
   handle(IPC.videoRepairTools, () => ({ available: Boolean(availableRepairTools()) }));
-  handle(IPC.vodWorkActivity, () => {
+  handle(IPC.vodWorkActivity, (): VodWorkOverviewState => {
     const scrape = vodLibrary?.getWorkActivity();
-    const scraping = new Set<string>();
-    if (scrape?.activeItemId) scraping.add(scrape.activeItemId);
-    if (vodPlayback?.quality?.phase === 'searching') scraping.add(vodPlayback.item.id);
-    const works = repo.listVodWorkActivity([...scraping], scrape?.queuedSources ?? []);
-    const active = repairQueue?.getActiveRepair();
-    if (active) {
-      const item = repo.getItem(active.itemId);
-      const task = works.find(({ workKey }) => workKey === item?.workKey)?.tasks.find(({ kind }) => kind === active.target);
-      if (task && item) task.activeRepair = { season: item.season, episode: item.episode, progress: active.progress };
+    const scraping = new Set(scrape?.activeItemIds);
+    if (vodPlayback && vodPlayback.scrapeRunning === vodPlayback.scrape.signal && !vodPlayback.scrape.signal.aborted) {
+      scraping.add(vodPlayback.item.id);
     }
-    return works;
+    const works = repo.listVodWorkActivity([...scraping], scrape?.queuedSources ?? []);
+    const byWork = new Map(works.map((work) => [work.workKey, work]));
+    for (const active of repairQueue?.getActiveRepairs() ?? []) {
+      const item = repo.getItem(active.itemId);
+      if (!item?.workKey) continue;
+      const task = byWork.get(item.workKey)?.tasks.find(({ kind }) => kind === active.target);
+      if (task) {
+        (task.activeRepairs ??= []).push({ itemId: item.id, season: item.season, episode: item.episode, progress: active.progress });
+      }
+    }
+    return { works, running: vodTaskPool.running, limit: vodTaskPool.limit };
   });
   handle(IPC.videoRepairProgress, (payload: { itemId: string; target?: VideoRepairTarget }) => {
     const target = payload?.target ?? '4k';
@@ -1765,8 +1783,7 @@ async function bootstrap(): Promise<void> {
     if (!mpvPath) return null;
     const candidate = providerFor(source);
     return candidate instanceof OnlineVideoProvider ? candidate : null;
-  }, electronFetch, onVodLibraryChecked, (error) => log('[online] 影库高清核验未完成', error));
-  if (settings.autoHdScrape) queueExistingVodSources();
+  }, electronFetch, onVodLibraryChecked, (error) => log('[online] 影库高清核验未完成', error), vodTaskPool);
   repairQueue = new VideoRepairQueue(repo, availableRepairTools, () => join(settings.cacheDir, 'video-repairs'),
     (item, source) => {
       const saved = repo.getVodQuality(item.id);
@@ -1779,7 +1796,8 @@ async function bootstrap(): Promise<void> {
         addVideoRepairChoices(session);
         sendPlayerState(state);
       }
-    }, (error) => log('[repair] 后台视频修复中断', error));
+    }, (error) => log('[repair] 后台视频修复中断', error), undefined, vodTaskPool);
+  if (settings.autoHdScrape) queueExistingVodSources();
   repairQueue.start();
 
   mobileSync = new MobileSync({ repo, providerFor: (id) => providerFor(requireSource(id)), artwork: libraryArtwork, isVideo,

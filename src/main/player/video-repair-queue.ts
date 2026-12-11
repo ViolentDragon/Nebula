@@ -5,6 +5,7 @@ import {
   type VideoRepairProgress, type VideoRepairTarget,
 } from '../../shared/video-repair';
 import type { Repository } from '../db';
+import { VodTaskPool } from '../vod-task-pool';
 import type { ResolvedMedia } from '../sources/types';
 import { resolutionLabel, type VideoDimensions } from '../sources/stream-quality';
 import { restoreVideo, type VideoRepairTools } from './video-repair';
@@ -14,15 +15,17 @@ const NEW_EPISODE_PRIORITY = 3;
 const MANUAL_REPAIR_PRIORITY = 4;
 const PLAYBACK_PRIORITY = 5;
 
+interface ActiveRepair {
+  itemId: string;
+  target: VideoRepairTarget;
+  abort: AbortController;
+  progress: VideoRepairProgress;
+}
+
 export class VideoRepairQueue {
-  private active: AbortController | undefined;
   private preferredItemId: string | undefined;
-  private processing: {
-    itemId: string;
-    target: VideoRepairTarget;
-    abort: AbortController;
-    progress: VideoRepairProgress;
-  } | undefined;
+  private readonly processing = new Map<string, ActiveRepair>();
+  private readonly unregister: () => void;
   private closed = false;
 
   constructor(
@@ -33,9 +36,10 @@ export class VideoRepairQueue {
     private readonly update: (itemId: string) => void,
     private readonly report: (error: unknown) => void,
     private readonly restore = restoreVideo,
-
+    private readonly pool = new VodTaskPool(),
   ) {
     repo.recoverVideoRepairs();
+    this.unregister = this.pool.register(() => this.startNext());
   }
 
   enqueueIndexed(items: readonly MediaItem[], mode: AutomaticVideoRepair, firstScan: boolean, playing?: MediaItem): void {
@@ -87,10 +91,13 @@ export class VideoRepairQueue {
     this.checkRepairFile(item.id, '4k');
     const current = this.queueSeriesFrom(item, PLAYBACK_PRIORITY, true);
     this.preferredItemId = item.id;
-    if (current?.status === 'queued' || current?.status === 'running') {
-      const processing = this.processing;
-      if (processing && (processing.itemId !== item.id || processing.target !== '4k')) {
-        processing.abort.abort();
+    if (current?.status === 'queued') {
+      const sameEpisode = this.processing.get(item.id);
+      if (sameEpisode?.target === '2k') sameEpisode.abort.abort();
+      else if (this.pool.running >= this.pool.limit
+          && ![...this.processing.values()].some(({ abort }) => abort.signal.aborted)) {
+        // Reserve a slot for the playing episode when all workers are occupied.
+        this.processing.values().next().value?.abort.abort();
       }
     }
     this.update(item.id);
@@ -104,20 +111,24 @@ export class VideoRepairQueue {
     return job;
   }
 
-  getActiveRepair(): { itemId: string; target: VideoRepairTarget; progress: VideoRepairProgress } | undefined {
-    const active = this.processing;
-    return active && { itemId: active.itemId, target: active.target, progress: active.progress };
+  getActiveRepairs(): Array<Pick<ActiveRepair, 'itemId' | 'target' | 'progress'>> {
+    return [...this.processing.values()].filter(({ abort }) => !abort.signal.aborted)
+      .map(({ itemId, target, progress }) => ({ itemId, target, progress }));
   }
 
   getProgress(item: MediaItem, target: VideoRepairTarget = '4k'): VideoRepairOverview {
     const episodes = this.repo.listVideoRepairEpisodes(item, target);
     const job = this.repo.listVideoRepairs(item.id).find((entry) => entry.target === target);
-    const processing = this.processing;
-    const activeEpisode = processing?.target === target
-      ? episodes.find((episode) => episode.itemId === processing.itemId) ??
-        (job && processing.itemId === item.id
-          ? { itemId: item.id, season: item.season, episode: item.episode, status: job.status } : null)
-      : null;
+    const currentRepair = this.processing.get(item.id);
+    const playingRepair = currentRepair?.target === target && !currentRepair.abort.signal.aborted ? currentRepair : undefined;
+    const otherEpisode = episodes.find(({ itemId, status }) => {
+      const repair = this.processing.get(itemId);
+      return status === 'running' && repair?.target === target && !repair.abort.signal.aborted;
+    });
+    const processing = playingRepair ?? (otherEpisode && this.processing.get(otherEpisode.itemId));
+    const activeEpisode = playingRepair && job
+      ? { itemId: item.id, season: item.season, episode: item.episode, status: job.status }
+      : otherEpisode;
     const series = episodes.length ? { total: episodes.length, completed: 0, queued: 0, waiting: 0, failed: 0 } : null;
     if (series) {
       for (const { status } of episodes) {
@@ -129,7 +140,7 @@ export class VideoRepairQueue {
     }
     return {
       available: Boolean(this.tools()),
-      runningTarget: processing?.target ?? null,
+      runningTarget: currentRepair?.target ?? processing?.target ?? null,
       current: job ? { target: job.target, status: job.status, error: job.error } : null,
       active: activeEpisode && processing ? { ...activeEpisode, progress: processing.progress } : null,
       series,
@@ -144,77 +155,77 @@ export class VideoRepairQueue {
   }
 
   start(): void {
-    if (this.closed || this.active) return;
-    const tools = this.tools();
-    if (!tools || !this.repo.getNextVideoRepair(this.preferredItemId)) return;
-    const task = new AbortController();
-    this.active = task;
-    void this.run(tools, task.signal).then(() => {
-      this.active = undefined;
-      this.start();
-    }, (error) => {
-      this.active = undefined;
-      if (!task.signal.aborted) this.report(error);
-    });
+    if (!this.closed) this.pool.fill();
   }
 
   pauseRemovedWork(): void {
-    const processing = this.processing;
-    if (processing && !this.repo.getItem(processing.itemId)) processing.abort.abort();
+    for (const task of this.processing.values()) {
+      if (!this.repo.getItem(task.itemId)) task.abort.abort();
+    }
   }
 
   dispose(): void {
     this.closed = true;
-    this.active?.abort();
+    this.unregister();
+    for (const task of this.processing.values()) task.abort.abort();
   }
 
-  private async run(tools: VideoRepairTools, signal: AbortSignal): Promise<void> {
-    let job;
-    while (!signal.aborted && (job = this.repo.getNextVideoRepair(this.preferredItemId))) {
-      const abort = new AbortController();
-      const task = AbortSignal.any([signal, abort.signal]);
-      const processing: NonNullable<VideoRepairQueue['processing']> = {
-        itemId: job.itemId, target: job.target, abort, progress: { phase: 'preparing', percent: null },
-      };
-      this.processing = processing;
-      this.repo.saveVideoRepair({ ...job, status: 'running', error: null });
+  private startNext(): Promise<void> | undefined {
+    if (this.closed) return;
+    const tools = this.tools();
+    if (!tools) return;
+    const job = this.repo.getNextVideoRepair(this.preferredItemId);
+    if (!job) return;
+
+    const processing: ActiveRepair = {
+      itemId: job.itemId, target: job.target, abort: new AbortController(), progress: { phase: 'preparing', percent: null },
+    };
+    this.repo.saveVideoRepair({ ...job, status: 'running', error: null });
+    this.processing.set(job.itemId, processing);
+    return this.run(job, tools, processing).catch((error) => {
+      if (!this.closed) this.report(error);
+    }).finally(() => {
+      if (this.processing.get(job.itemId) === processing) this.processing.delete(job.itemId);
+    });
+  }
+
+  private async run(job: NonNullable<ReturnType<Repository['getNextVideoRepair']>>, tools: VideoRepairTools, processing: ActiveRepair): Promise<void> {
+    const signal = processing.abort.signal;
+    let result = job;
+    try {
       this.update(job.itemId);
-      let result = job;
-      try {
-        const item = this.repo.getItem(job.itemId);
-        const source = item && this.repo.getSource(item.sourceId);
-        if (!item || item.missing || !source?.enabled) throw new Error('此视频的片源已移除或停用');
-        const progress = (update: VideoRepairProgress) => { processing.progress = update; };
-        const cached = job.target === '2k' ? this.repo.listVideoRepairs(item.id)
-          .find(({ target, status }) => target === '4k' && status === 'ready')?.video : null;
-        let video = cached && existsSync(cached.path)
-          ? await this.restore(tools, { url: cached.path, headers: {} }, job.target, this.directory(),
-            item.id, item.section === 'anime', task, progress, true).catch(() => {
-              task.throwIfAborted();
-              return null;
-            })
-          : null;
-        if (!video) {
-          const media = await this.resolve(item, source, task);
-          task.throwIfAborted();
-          const tier = media.dimensions && resolutionLabel(media.dimensions);
-          const native = tier === '4K' || (job.target === '2k' && tier === '2K');
-          if (!native) video = await this.restore(tools, media, job.target, this.directory(),
-            item.id, item.section === 'anime', task, progress);
-        }
+      const item = this.repo.getItem(job.itemId);
+      const source = item && this.repo.getSource(item.sourceId);
+      if (!item || item.missing || !source?.enabled) throw new Error('此视频的片源已移除或停用');
+      const progress = (update: VideoRepairProgress) => { processing.progress = update; };
+      const cached = job.target === '2k' ? this.repo.listVideoRepairs(item.id)
+        .find(({ target, status }) => target === '4k' && status === 'ready')?.video : null;
+      let video = cached && existsSync(cached.path)
+        ? await this.restore(tools, { url: cached.path, headers: {} }, job.target, this.directory(),
+          item.id, item.section === 'anime', signal, progress, true).catch(() => {
+            signal.throwIfAborted();
+            return null;
+          })
+        : null;
+      if (!video) {
+        const media = await this.resolve(item, source, signal);
         signal.throwIfAborted();
-        result = { ...job, status: video ? 'ready' : 'native', video, error: null };
-      } catch (error) {
-        if (signal.aborted) return;
-        result = abort.signal.aborted
-          ? { ...job, status: 'queued', video: null, error: null }
-          : { ...job, status: 'failed', video: null, error: error instanceof Error ? error.message : '视频修复失败' };
-      } finally {
-        this.processing = undefined;
+        const tier = media.dimensions && resolutionLabel(media.dimensions);
+        const native = tier === '4K' || (job.target === '2k' && tier === '2K');
+        if (!native) video = await this.restore(tools, media, job.target, this.directory(),
+          item.id, item.section === 'anime', signal, progress);
       }
-      if (result.status === 'queued') this.repo.saveVideoRepair(result);
-      else this.repo.finishVideoRepair(result);
-      this.update(job.itemId);
+      signal.throwIfAborted();
+      result = { ...job, status: video ? 'ready' : 'native', video, error: null };
+    } catch (error) {
+      result = signal.aborted
+        ? { ...job, status: 'queued', video: null, error: null }
+        : { ...job, status: 'failed', video: null, error: error instanceof Error ? error.message : '视频修复失败' };
     }
+    if (this.closed) return;
+    if (result.status === 'queued') this.repo.saveVideoRepair(result);
+    else this.repo.finishVideoRepair(result);
+    this.processing.delete(job.itemId);
+    this.update(job.itemId);
   }
 }

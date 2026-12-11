@@ -1,19 +1,27 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import type { Repository } from '../db';
 import type { MediaItem, StorageSource } from '../../shared/types';
+import { VodTaskPool } from '../vod-task-pool';
 import { findNativeVodUpgrade, loadVodRouteLookup, OnlineVideoProvider, type VerifiedVodUpgrade } from './online-video';
 import { resolutionLabel } from './stream-quality';
 
 export const VOD_QUALITY_MAX_AGE = 24 * 60 * 60 * 1000;
 
 type Store = Pick<Repository, 'getSource' | 'getItem' | 'listVodQualityItems' | 'saveVodQuality' | 'updateItemMeta'>;
-type RouteLookup = Awaited<ReturnType<typeof loadVodRouteLookup>>;
+type RouteLookup = ReturnType<typeof loadVodRouteLookup>;
+
+interface SourceCheck {
+  sourceId: string;
+  urgent: boolean;
+  controller: AbortController;
+  signal: AbortSignal;
+}
 
 export class VodLibraryScraper {
   private readonly sources = new Set<string>();
   private readonly priority = new Map<string, string>();
-  private active: AbortController | undefined;
-  private probing: { sourceId: string; itemId: string; urgent: boolean; controller: AbortController } | undefined;
+  private readonly active = new Map<string, SourceCheck>();
+  private readonly catalogues = new Map<string, { expires: number; routes: RouteLookup }>();
+  private cycle = new AbortController();
 
   constructor(
     private readonly repo: Store,
@@ -21,85 +29,92 @@ export class VodLibraryScraper {
     private readonly fetcher: typeof fetch,
     private readonly completed: (itemId: string, upgrade: VerifiedVodUpgrade | null) => void,
     private readonly reportError: (error: unknown) => void,
-  ) {}
+    private readonly pool = new VodTaskPool(),
+  ) {
+    this.pool.register(() => this.startNext());
+  }
 
   enqueue(sourceId: string, itemId?: string): void {
     this.sources.add(sourceId);
     if (itemId) {
       this.priority.set(sourceId, itemId);
-      if (this.probing && !this.probing.urgent && this.probing.itemId !== itemId) {
-        this.probing.controller.abort();
+      const current = this.active.get(itemId);
+      if (current && !current.signal.aborted) current.urgent = true;
+      else if (this.pool.running >= this.pool.limit) {
+        [...this.active.values()].find(({ urgent, signal }) => !urgent && !signal.aborted)?.controller.abort();
       }
     }
-    this.start();
+    this.pool.fill();
   }
 
-  getWorkActivity(): { queuedSources: string[]; activeItemId?: string } {
-    const current = this.probing?.controller.signal.aborted ? undefined : this.probing;
+  getWorkActivity(): { queuedSources: string[]; activeItemIds: string[] } {
     const queuedSources = new Set(this.sources);
-    if (current) queuedSources.add(current.sourceId);
-    return { queuedSources: [...queuedSources], activeItemId: current?.itemId };
+    const activeItemIds = [];
+    for (const [itemId, task] of this.active) {
+      if (task.signal.aborted) continue;
+      activeItemIds.push(itemId);
+      queuedSources.add(task.sourceId);
+    }
+    return { queuedSources: [...queuedSources], activeItemIds };
   }
 
   cancel(): void {
     this.sources.clear();
     this.priority.clear();
-    this.active?.abort();
+    this.catalogues.clear();
+    this.cycle.abort();
+    this.cycle = new AbortController();
   }
 
-  private start(): void {
-    if (this.active || !this.sources.size) return;
-    const task = new AbortController();
-    this.active = task;
-    void this.run(task.signal).catch((error) => {
-      if (!task.signal.aborted) this.reportError(error);
-    }).finally(() => {
-      this.active = undefined;
-      this.start();
-    });
-  }
-
-  private async run(signal: AbortSignal): Promise<void> {
-    const catalogues = new Map<string, { expires: number; routes: RouteLookup }>();
+  private startNext(): Promise<void> | undefined {
+    const ordered = new Set([...this.priority.keys(), ...this.sources]);
     const retryBefore = Date.now() - VOD_QUALITY_MAX_AGE;
-    while (this.sources.size && !signal.aborted) {
-      const urgent = this.priority.keys().next().value;
-      const sourceId = urgent ?? this.sources.values().next().value!;
+    for (const sourceId of ordered) {
       const selectedItem = this.priority.get(sourceId);
       this.priority.delete(sourceId);
       this.sources.delete(sourceId);
+
       const source = this.repo.getSource(sourceId);
       if (!source?.enabled || source.config.kind !== 'online') continue;
       const provider = this.provider(source);
       if (!provider) continue;
-      const items = this.repo.listVodQualityItems(sourceId, retryBefore, selectedItem);
-      const item = items[0];
-      if (!item) continue;
-
-      const controller = new AbortController();
-      this.probing = { sourceId, itemId: item.id, urgent: item.id === selectedItem, controller };
-      const itemSignal = AbortSignal.any([signal, controller.signal]);
-      try {
-        const upgrade = await this.scrapeItem(source.config.vod, provider, item, catalogues, itemSignal);
-        itemSignal.throwIfAborted();
-        const current = this.repo.getItem(item.id);
-        if (current && !current.missing && this.repo.getSource(sourceId)?.enabled) {
-          this.repo.saveVodQuality(item.id, upgrade);
-          this.completed(item.id, upgrade);
-        }
-      } catch (error) {
-        if (signal.aborted) break;
-        if (controller.signal.aborted) {
-          this.sources.add(sourceId);
-          continue;
-        }
-        this.reportError(error);
-        this.repo.saveVodQuality(item.id, null);
-      } finally {
-        this.probing = undefined;
+      const [item, next] = this.repo.listVodQualityItems(sourceId, retryBefore, selectedItem, [...this.active.keys()]);
+      if (!item) {
+        if ([...this.active.values()].some((check) => check.sourceId === sourceId)) this.sources.add(sourceId);
+        continue;
       }
-      if (items.length > 1) this.sources.add(sourceId);
-      if (!this.priority.size) await delay(300, undefined, { signal });
+      if (next) this.sources.add(sourceId);
+      const cycle = this.cycle.signal;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([cycle, controller.signal]);
+      this.active.set(item.id, { sourceId, urgent: item.id === selectedItem, controller, signal });
+      return this.runCheck(source, provider, item, cycle, signal).finally(() => {
+        this.active.delete(item.id);
+        if (controller.signal.aborted && !cycle.aborted) this.sources.add(sourceId);
+      });
+    }
+  }
+
+  private async runCheck(
+    source: StorageSource,
+    provider: OnlineVideoProvider,
+    item: MediaItem,
+    cycle: AbortSignal,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      const reference = source.config.kind === 'online' ? source.config.vod : undefined;
+      const upgrade = await this.scrapeItem(reference, provider, item, cycle, signal);
+      signal.throwIfAborted();
+      const current = this.repo.getItem(item.id);
+      if (current && !current.missing && this.repo.getSource(source.id)?.enabled) {
+        this.repo.saveVodQuality(item.id, upgrade);
+        this.completed(item.id, upgrade);
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      this.reportError(error);
+      this.repo.saveVodQuality(item.id, null);
     }
   }
 
@@ -107,7 +122,7 @@ export class VodLibraryScraper {
     reference: import('../../shared/vod-search').VodReference | undefined,
     provider: OnlineVideoProvider,
     item: MediaItem,
-    catalogues: Map<string, { expires: number; routes: RouteLookup }>,
+    cycle: AbortSignal,
     signal: AbortSignal,
   ): Promise<VerifiedVodUpgrade | null> {
     const probe = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
@@ -121,13 +136,18 @@ export class VodLibraryScraper {
 
     const title = item.seriesTitle ?? item.title;
     const key = JSON.stringify([reference?.source, reference?.id, title]);
-    let lookup = catalogues.get(key);
+    let lookup = this.catalogues.get(key);
     if (!lookup || lookup.expires < Date.now()) {
-      const routeSignal = AbortSignal.any([signal, AbortSignal.timeout(6500)]);
-      lookup = { expires: Date.now() + 10 * 60 * 1000, routes: await loadVodRouteLookup(title, reference, this.fetcher, routeSignal) };
-      catalogues.set(key, lookup);
+      this.catalogues.delete(key);
+      const oldest = this.catalogues.keys().next().value;
+      if (this.catalogues.size >= 128 && oldest) this.catalogues.delete(oldest);
+      const routeSignal = AbortSignal.any([cycle, AbortSignal.timeout(6500)]);
+      lookup = { expires: Date.now() + 10 * 60 * 1000, routes: loadVodRouteLookup(title, reference, this.fetcher, routeSignal) };
+      this.catalogues.set(key, lookup);
     }
-    const candidates = lookup.routes(item);
+    const routes = await lookup.routes;
+    signal.throwIfAborted();
+    const candidates = routes(item);
     return findNativeVodUpgrade(candidates, provider, original ?? { width: 0, height: 0 },
       AbortSignal.any([signal, AbortSignal.timeout(20_000)]));
   }

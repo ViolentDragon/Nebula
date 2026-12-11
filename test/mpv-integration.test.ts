@@ -24,7 +24,7 @@ function findSample(): string | null {
   return SAMPLES.find((p) => existsSync(p)) ?? null;
 }
 
-test('Windows 全屏底栏只裁剪原生视频窗口的可见区域，保持窗口尺寸', async (t) => {
+test('Windows 原生视频窗口初始化可重试，全屏底栏只裁剪可见区域', async (t) => {
   if (process.platform !== 'win32') return t.skip('需要 Win32 窗口');
   const [{ load, struct }, { WindowsVideoSurface }] = await Promise.all([
     import('koffi'), import('../src/main/player/windows-video-surface'),
@@ -40,6 +40,18 @@ test('Windows 全屏底栏只裁剪原生视频窗口的可见区域，保持窗
   try {
     const handle = Buffer.alloc(8);
     handle.writeBigUInt64LE(BigInt(parent));
+    const koffi = require('koffi') as typeof import('koffi');
+    const initialLoad = koffi.load;
+    const temporaryError = new Error('模拟原生组件暂时无法加载');
+    const mockedLoad = t.mock.method(koffi, 'load', (library: string | null) => {
+      if (library === 'gdi32.dll') throw temporaryError;
+      return initialLoad(library);
+    });
+    try {
+      assert.throws(() => new WindowsVideoSurface(handle, () => undefined), temporaryError);
+    } finally {
+      mockedLoad.mock.restore();
+    }
     const surface = new WindowsVideoSurface(handle, () => undefined);
     const child = BigInt(surface.wid);
     const bounds = { x: 10, y: 20, width: 320, height: 180, scale: 1.25 };
