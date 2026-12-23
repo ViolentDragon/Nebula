@@ -313,9 +313,7 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
       if (event.target.matches(':focus-visible')) showControls(browseDelay);
     }}
     data-playing={player.status === 'playing' && !player.pausedForCache}>
-    <Timeline player={player} live={live} seek={(position) => run('seek', position)} />
-    <div className="deck-console">
-      <div className="player__info">
+    <div className="player__info">
         <span className="deck-meter" aria-hidden="true"><i /><i /><i /><i /></span>
         <div className="player__identity">
           <div className="player__title" title={media?.title ?? player.title ?? undefined}>{media?.title ?? player.title ?? '未知'}</div>
@@ -325,7 +323,9 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
             {qualityStatus}
           </div>
         </div>
-      </div>
+    </div>
+    <Timeline player={player} live={live} seek={(position) => run('seek', position)} />
+    <div className="deck-console">
       <div className="player__controls deck-transport">
         {previous ? <ControlButton icon="previous" label={'上一集 · ' + previous.title} onClick={previous.play} /> : null}
         <ControlButton icon="rewind" label="后退 10 秒" shortcut="ArrowLeft" onClick={() => run('seek-relative', -10)} disabled={!active || live} />
@@ -349,7 +349,7 @@ export function PlayerControls({ player, playerCmd, onStop, media, onRestart, pr
           onChange={(event) => run('video-enhancement', event.currentTarget.value, true)}>
           {VIDEO_ENHANCEMENT_MODES.map((mode) => <option key={mode} value={mode}>{enhancementLabels[mode]}</option>)}
         </select> : null}
-        {onOpenSettings ? <ControlButton icon="settings" label="设置" onClick={onOpenSettings} /> : null}
+        {onOpenSettings ? <button type="button" className="btn btn--ghost btn--sm deck-tools-toggle" onClick={onOpenSettings}><Icon name="link" /> 片源与刮削</button> : null}
         <button className="btn btn--ghost btn--sm deck-tools-toggle" type="button" aria-expanded={tools}
           aria-controls={tools ? toolId : undefined}
           onClick={() => { setTools(!tools); scheduleHide(tools ? 1000 : 6000); }}>

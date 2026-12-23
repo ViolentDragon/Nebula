@@ -37,6 +37,7 @@ import { OnlineSearchResults } from './OnlineSearchResults';
 import { MediaSourceBadges, mediaOrigins } from './MediaSourceBadges';
 import { FavoriteButton, FavoritesPage } from './FavoritesPage';
 import { Poster } from './Poster';
+import { LibraryShowcase } from './LibraryShowcase';
 import type { FavoriteAction, FavoriteSelection, FavoriteUpdate, FavoritesState } from '../shared/favorites';
 import type { VodSearchHit, VodSelection } from '../shared/vod-search';
 import { onlineSourceDisplayName, type OnlineImportResult } from '../shared/online-sources';
@@ -110,10 +111,13 @@ function RailGroup({ order, current, unreadFavorites, onNavigate }: {
   unreadFavorites: number;
   onNavigate: (nav: LibraryMenuKey) => void;
 }) {
-  const active = order.findIndex((key) => current === key);
+  const rail = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const selected = rail.current?.querySelector<HTMLElement>('[aria-current="page"]');
+    selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [current]);
   return <nav className="nav" aria-label="媒体库">
-    <div className="nav__items" style={{ '--active-index': Math.max(0, active) } as CSSProperties}>
-      <span className="nav__indicator" data-active={active !== -1} aria-hidden="true" />
+    <div ref={rail} className="nav__items">
       {order.map((key) => <button key={key}
         className={'nav__item' + (current === key ? ' is-active' : '')}
         aria-current={current === key ? 'page' : undefined} title={NAV[key].label} onClick={() => onNavigate(key)}>
@@ -418,7 +422,7 @@ export default function App() {
   }, [hasLibrary, libraryVersion, loadLibrary, search]);
 
   useEffect(() => {
-    if (nav === 'continue') void loadContinue();
+    if (nav === 'continue' || nav === 'all') void loadContinue();
   }, [nav, continueVersion, loadContinue]);
 
   useEffect(() => {
@@ -732,22 +736,23 @@ export default function App() {
   return (
     <div ref={appMotion} className={playbackFullscreen ? "app app--playback-fullscreen" : "app"}>
       <div className="window-drag" aria-hidden="true" />
-      <aside className="sidebar">
-        <div className="brand">
-          <button className="brand__button" aria-label="设置" title="设置"
-            aria-current={nav === 'settings' ? 'page' : undefined} onClick={() => openSettings('profile')}>
-            <ProfileAvatar src={profile?.avatar ?? null} className="brand__mark" />
-            <span className="brand__badge" aria-hidden="true"><Icon name="settings" /></span>
-          </button>
-          <div className="brand__identity">
-            <div className="brand__name" title={profile?.name ?? 'Nebula'}>{profile?.name ?? 'Nebula'}</div>
-            <div className="brand__sub">{isBrowserPreview ? '浏览器版' : '星云影库'}</div>
-          </div>
-        </div>
-
+      <header className="sidebar application-header">
+        <button className="brand brand__home" type="button" aria-label="影库首页" onClick={() => changeNav('all')}>
+          <ProfileAvatar src={null} className="brand__mark" />
+          <span className="brand__identity">
+            <strong className="brand__name">Nebula</strong>
+            <small className="brand__sub">{isBrowserPreview ? '浏览器版' : '星云影库'}</small>
+          </span>
+        </button>
         <RailGroup order={(menuOrder ?? DEFAULT_LIBRARY_MENU).filter((key) => !isBrowserPreview || key !== 'favorites')}
           unreadFavorites={favorites.entries.filter(({ unread }) => unread > 0).length} current={nav} onNavigate={changeNav} />
-      </aside>
+        <button className="brand__button profile-trigger" aria-label="设置" title="设置"
+          aria-current={nav === 'settings' ? 'page' : undefined} onClick={() => openSettings('profile')}>
+          <span className="profile-trigger__name" title={profile?.name ?? 'Nebula'}>{profile?.name ?? 'Nebula'}</span>
+          <ProfileAvatar src={profile?.avatar ?? null} className="profile-trigger__avatar" />
+          <Icon name="settings" />
+        </button>
+      </header>
 
       <main className="main">
         {watching && watch ? <WatchPage selection={watch} player={watchPlayer} opening={busy === watch.item.id} episodeSort={episodeSort}
@@ -756,7 +761,7 @@ export default function App() {
           onBack={leaveWatch} onStop={() => { stopPlayback(); leaveWatch(); }}
           onPlay={(item, restart) => void play(item, watch.series, restart)} onCommand={playerCmd} /> : null}
 
-        <header className="topbar" hidden={watching || (isLive && !backgroundWatch)}>
+        <header className="topbar" hidden={watching || (isLive && !backgroundWatch) || (!catalogTools && !backgroundWatch)}>
           <div className="topbar__title">
             <Icon name={nav === 'settings' ? 'settings' : NAV[nav].icon} />
             <span key={nav} className="topbar__name">{navLabel}</span>
@@ -908,6 +913,7 @@ export default function App() {
         ) : (
           <LibraryView key={nav} home={nav === 'all'} video={isCatalog} label={navLabel} entries={entries} sourceKinds={sourceKinds}
             favoriteButton={favoriteButton}
+            recent={continueList} onResume={(item, position) => openItem(item, position)} onHistory={() => changeNav('continue')}
             online={isOnline} selectionScope={loadedBrowseKey === browseKey ? browseKey : null}
             sourceCount={isOnline ? sources.filter((source) => source.kind === 'online' && source.enabled).length : sources.length}
             total={total} loading={loading} error={libraryError} search={search} genre={genre} page={page} busy={busy}
@@ -1061,8 +1067,11 @@ function LoadingCards({ portrait = false }: { portrait?: boolean }) {
 }
 
 function LibraryView({ home, video, online, onlineSearch, selectionScope, label, entries, sourceKinds, favoriteButton, total, loading, error, search, genre, page, busy, sourceCount, detailPending,
-  onRetry, onGenre, onClear, onPage, onOpenSeries, onOpenMovie, onOpenItem, onEdit, onAddSource, onSources }: {
+  recent, onResume, onHistory, onRetry, onGenre, onClear, onPage, onOpenSeries, onOpenMovie, onOpenItem, onEdit, onAddSource, onSources }: {
   home: boolean;
+  recent: Array<{ item: MediaItem; record: { position: number; duration: number } }>;
+  onResume: (item: MediaItem, position: number) => void;
+  onHistory: () => void;
   video: boolean;
   online: boolean;
   onlineSearch?: ReactNode;
@@ -1145,30 +1154,13 @@ function LibraryView({ home, video, online, onlineSearch, selectionScope, label,
 
   return (
     <section className="library-view">
-      {showHero ? <div className="library-hero" data-motion="parallax">
-        <div className="library-hero__screen">
-          <div className="library-hero__art" aria-hidden="true" />
-          <div className="library-hero__content">
-            <h1>我的影库</h1>
-            <div className="library-hero__actions">
-              {total > 0
-                ? <button className="btn btn--primary" onClick={() => {
-                  results.current?.focus({ preventScroll: true });
-                  results.current?.scrollIntoView({ block: 'start' });
-                }}>浏览作品 <Icon name="down" /></button>
-                : <button className="btn btn--primary" onClick={sourceCount ? onSources : onAddSource}>
-                  <Icon name={sourceCount ? 'sources' : 'plus'} /> {sourceCount ? '管理存储源' : '添加存储源'}
-                </button>}
-            </div>
-          </div>
-        </div>
-        <dl className="library-hero__stats">
-          <div><dt>部作品</dt><dd>{loading && !total ? '—' : total.toLocaleString('zh-CN')}</dd></div>
-          <div><dt>个存储源</dt><dd>{sourceCount.toLocaleString('zh-CN')}</dd></div>
-        </dl>
-      </div> : null}
+      {showHero ? <LibraryShowcase entries={entries} total={total} sources={sourceCount} loading={loading}
+        recent={recent} sourceKinds={sourceKinds} onResume={onResume} onHistory={onHistory}
+        onSources={sourceCount ? onSources : onAddSource}
+        onOpen={(entry) => entry.kind === 'series' ? onOpenSeries(entry.series.key) : onOpenItem(entry.item)}
+        onBrowse={() => { results.current?.focus({ preventScroll: true }); results.current?.scrollIntoView({ block: 'start' }); }} /> : null}
 
-      {!online && !showHero ? <PageHeading
+      {!showHero ? <PageHeading
         title={search.trim() ? '搜索结果' : label}
         icon={search.trim() ? 'search' : Object.values(NAV).find((entry) => entry.label === label)?.icon}
         description={search.trim() ? `关键词「${search.trim()}」` : undefined}
@@ -1177,7 +1169,7 @@ function LibraryView({ home, video, online, onlineSearch, selectionScope, label,
       {onlineSearch}
       <div className="catalog-results" ref={results} tabIndex={-1} aria-busy={loading}>
         <div className="catalog-heading">
-          {showHero ? <h2>全部作品</h2> : onlineSearch ? <h2>影库结果</h2> : null}
+          {showHero ? <h2>全部作品</h2> : onlineSearch ? <h2>已收录作品</h2> : null}
           <span>{loading ? '正在加载…' : `${total.toLocaleString('zh-CN')} ${video ? '部作品' : '项'}`}</span>
           {allowBatchRemove && (visibleKeys.length || selecting) ? <div className="catalog-batch" role="group" aria-label="批量移除在线作品">
             {selecting ? <>
@@ -1272,12 +1264,14 @@ function LibraryView({ home, video, online, onlineSearch, selectionScope, label,
                   <div className="card__meta">{pending ? '正在打开…' : meta.filter(Boolean).join(' · ')}</div>
                 </div>
                 </button>
-                {!selecting && entry.kind === 'item' && entry.item.section === 'movie' && (entry.item.overview || entry.item.rating !== null) ?
+                {!selecting && video ? <div className="catalog-card__commands">
+                {entry.kind === 'item' && entry.item.section === 'movie' && (entry.item.overview || entry.item.rating !== null) ?
                   <button className="catalog-card__edit catalog-card__details" data-return-key={"details:" + entry.item.id} title="影片详情" aria-label={'查看《' + name + '》的详情'}
-                    onClick={() => onOpenMovie(entry.item)}><Icon name="info" /></button> : null}
-                {!selecting && video ? favoriteButton(entry.workKey, name, true) : null}
-                {!selecting && video && entry.workKey ? <button className="catalog-card__edit" title="修改题材" aria-label={`修改《${name}》的题材`}
-                  onClick={() => onEdit({ workKey: entry.workKey!, title: name, genres: item.genres ?? [] })}><Icon name="edit" /></button> : null}
+                    onClick={() => onOpenMovie(entry.item)}><Icon name="info" /><span>详情</span></button> : null}
+                {favoriteButton(entry.workKey, name, true)}
+                {entry.workKey ? <button className="catalog-card__edit" title="修改题材" aria-label={`修改《${name}》的题材`}
+                  onClick={() => onEdit({ workKey: entry.workKey!, title: name, genres: item.genres ?? [] })}><Icon name="edit" /><span>题材</span></button> : null}
+                </div> : null}
               </div>;
             })}
           </div>}
@@ -1362,7 +1356,6 @@ function MovieDetail({ item, origins, favoriteAction, busy, onBack, onPlay, erro
           <div className="detail__meta">
             {[item.year, item.rating === null ? null : 'TMDB ' + item.rating.toFixed(1) + '/10', item.resolution].filter(Boolean).join(' · ')}
           </div>
-          {item.overview ? <p className="detail__overview">{item.overview}</p> : null}
           {item.genres?.length ? <div className="detail__genres">{item.genres.map((genre) => <span key={genre}>{genre}</span>)}</div> : null}
           <div className="detail__actions">
             <button className="btn btn--primary" disabled={busy} onClick={onPlay}>
@@ -1373,6 +1366,7 @@ function MovieDetail({ item, origins, favoriteAction, busy, onBack, onPlay, erro
           {error ? <p className="error" role="alert">{error}</p> : null}
         </div>
       </div>
+      {item.overview ? <section className="detail__synopsis"><h2>影片简介</h2><p>{item.overview}</p></section> : null}
     </section>
   );
 }
@@ -1427,7 +1421,6 @@ function SeriesDetail({
             {data.summary.episodeCount} 集 · {data.summary.seasonCount} 季
             {data.summary.rating !== null ? ' · TMDB ' + data.summary.rating.toFixed(1) + '/10' : ''}
           </div>
-          {data.summary.overview ? <p className="detail__overview">{data.summary.overview}</p> : null}
           {data.summary.genres.length ? <div className="detail__genres">{data.summary.genres.map((genre) => <span key={genre}>{genre}</span>)}</div> : null}
           <div className="detail__actions">
             {nextItem ? <button className="btn btn--primary" disabled={busy === nextItem.id} onClick={() => onPlay(nextItem)}>
@@ -1441,8 +1434,11 @@ function SeriesDetail({
           </div>
         </div>
       </div>
-      <EpisodePicker seasons={seasons} selectedSeason={selectedSeason} onSelectSeason={setSelectedSeason}
-        busy={busy} onPlay={onPlay} episodeSort={episodeSort} />
+      <div className="detail__body">
+        <EpisodePicker seasons={seasons} selectedSeason={selectedSeason} onSelectSeason={setSelectedSeason}
+          busy={busy} onPlay={onPlay} episodeSort={episodeSort} />
+        {data.summary.overview ? <section className="detail__synopsis"><h2>剧情简介</h2><p>{data.summary.overview}</p></section> : null}
+      </div>
     </section>
   );
 }
@@ -1492,7 +1488,7 @@ function EpisodePicker({ seasons, selectedSeason, onSelectSeason, activeId, busy
     });
   }, [seasons, selectedSeason, order]);
   return <section className="season">
-    <h2 className="season__title">选集</h2>
+    <header className="season__heading"><h2 className="season__title">选集</h2><small>{episodes.length.toLocaleString("zh-CN")} 集</small></header>
     <div className="season__controls">
       <div className="season-tabs" role="group" aria-label="选择季度">
         {seasons.map(([season, list]) => <button key={season} className="filter-chip" aria-pressed={season === selectedSeason}
@@ -1547,7 +1543,7 @@ function SourcesPanel({ sources, onAdd, onRemove, onTest, onScan, onBrowse, onSc
       </header>
       {sources.length === 0 ? <Empty icon="sources" title="还没有存储源" text="添加网盘、本地目录或在线片源，即可导入媒体。" /> : null}
       {storage.length ? <div className="source-list">{storage.map(renderSource)}</div> : null}
-      <GitHubPresetList initiallyOpen />
+      <GitHubPresetList />
       {online.length ? <details className="online-source__presets">
         <summary>管理已添加的在线连接</summary>
         <div className="source-list">{online.map(renderSource)}</div>

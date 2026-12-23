@@ -13,7 +13,7 @@ export function FavoriteButton({ title, saved, compact, onToggle }: {
   return <button type="button" className={compact ? 'favorite-toggle favorite-toggle--card' : 'btn btn--ghost favorite-toggle'}
     title={label} aria-label={label + '《' + title + '》'} aria-pressed={saved} onClick={onToggle}>
     <Icon name="bookmark" />
-    {!compact ? (saved ? '已收藏' : '收藏') : null}
+    <span>{saved ? '已收藏' : '收藏'}</span>
   </button>;
 }
 
@@ -57,13 +57,18 @@ export function FavoritesPage({ state, filter, pending, onFilter, onApply, onOpe
       action={<button type="button" className="btn btn--ghost" disabled={working} onClick={() => { setEditor({ name: '' }); setError(null); }}>
         <Icon name="plus" /> 新建分组
       </button>} />
-    <div className="favorites-page__filters" role="group" aria-label="收藏分组">
+    <div className="favorites-workspace">
+    <aside className="favorites-page__filters" aria-label="收藏分组">
+      <h2>我的分组</h2>
       {[...NAV_FILTERS, ...state.groups].map(({ id, name }) => (
         <button type="button" className="filter-chip" aria-pressed={filter === id} key={id} onClick={() => onFilter(id)}>
-          {name}{id === 'updates' && unread ? ' ' + unread : ''}
+          <Icon name={id === 'updates' ? 'continue' : 'bookmark'} /><span>{name}</span>
+          <small>{id === 'updates' ? unread : id === 'all' ? state.entries.length : state.entries.filter((entry) => entry.groupId === id).length}</small>
         </button>
       ))}
-    </div>
+    </aside>
+    <div className="favorites-page__collection">
+    <header className="catalog-heading"><h2>{group?.name ?? (filter === 'updates' ? '剧集更新' : '全部收藏')}</h2><span>{entries.length} 部作品</span></header>
     {group ? <div className="favorites-page__actions">
       <button type="button" className="btn btn--ghost btn--sm" disabled={working}
         onClick={() => setEditor({ groupId: group.id, name: group.name })}><Icon name="edit" /> 重命名</button>
@@ -131,5 +136,7 @@ export function FavoritesPage({ state, filter, pending, onFilter, onApply, onOpe
         </li>
       ))}
     </ul>}
+    </div>
+    </div>
   </section>;
 }

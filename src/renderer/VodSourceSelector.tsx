@@ -175,7 +175,7 @@ export function VodSourceSettings({ item, episode, player, onContinue }: VodSour
         <Icon name="play" /> 返回播放
       </button> : null}
     </header>
-    <div className="row vod-settings__views" role="group" aria-label="片源与刮削视图">
+    <div className="row vod-settings__views segmented-control" role="group" aria-label="片源与刮削视图">
       <button type="button" className="filter-chip" aria-pressed={view === 'tasks'} onClick={() => setView('tasks')}>任务总览</button>
       <button type="button" className="filter-chip" aria-pressed={view === 'current'} onClick={() => setView('current')}>当前影片</button>
     </div>

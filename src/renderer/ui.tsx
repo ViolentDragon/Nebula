@@ -81,9 +81,8 @@ export function PageHeading({ title, description, icon, onBack, backDisabled, ac
   return <header className="page-heading">
     {onBack ? <button className="btn back-link" onClick={onBack} disabled={backDisabled}><Icon name="back" /> 返回</button> : null}
     <div className="page-heading__row">
-      {icon ? <span className="page-heading__icon"><Icon name={icon} /></span> : null}
       <div className="page-heading__copy">
-        <h1 ref={heading} tabIndex={onBack ? -1 : undefined}>{title}</h1>
+        <div className="page-heading__title">{icon ? <Icon name={icon} /> : null}<h1 ref={heading} tabIndex={onBack ? -1 : undefined}>{title}</h1></div>
         {description ? <p>{description}</p> : null}
       </div>
       {action}

@@ -1,7 +1,8 @@
 import { openDatabase, type SqliteHandle, type SqlValue } from './sqlite';
+import { seriesKey } from './ids';
 import { USER_PROFILE_KEY } from '../user-profile';
 import type { RepairedVideo } from '../player/video-repair';
-import type { VideoRepairEpisodeStatus, VideoRepairStatus, VideoRepairTarget, VodWorkActivity } from '../../shared/video-repair';
+import type { VideoRepairEpisodeStatus, VideoRepairStatus, VideoRepairTarget, VodWorkActivity, VideoRepairProgress } from '../../shared/video-repair';
 import type { VerifiedVodUpgrade } from '../sources/online-video';
 import { resolutionLabel } from '../sources/stream-quality';
 import { DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V5, DDL_V6, DDL_V7, DDL_V8, DDL_V9, DDL_V10, SCHEMA_VERSION, WORK_KEY } from './schema';
@@ -267,9 +268,12 @@ export interface Repository {
     options?: { retry?: boolean; priority?: number; expandSeries?: boolean }): void;
   getNextVideoRepair(preferredItemId?: string): StoredRepair | null;
   listVideoRepairEpisodes(item: MediaItem, target?: VideoRepairTarget): VideoRepairEpisodeStatus[];
-  listVodWorkActivity(activeScrapes: readonly string[], queuedSources: readonly string[]): VodWorkActivity[];
+  listVodWorkActivity(activeScrapes: readonly string[], queuedSources: readonly string[],
+    activeRepairs?: readonly { itemId: string; target: VideoRepairTarget; progress: VideoRepairProgress }[]): VodWorkActivity[];
   finishVideoRepair(job: StoredRepair): void;
   listVideoRepairs(itemId: string): StoredRepair[];
+  listEpisodeRepairs(itemId: string): StoredRepair[];
+  sameVodEpisode(firstId: string, secondId: string): boolean;
   saveVideoRepair(job: StoredRepair): void;
   recoverVideoRepairs(): void;
 
@@ -367,6 +371,38 @@ export function createRepository(file: string): Repository {
     }
   }
 
+  // Group online tasks independently of the library's source-specific item IDs.
+  // Keep the original IDs for playback, switching sources and saved repair files.
+  db.function('vod_title_key', { deterministic: true }, (title, year) =>
+    seriesKey(mustStr(title).normalize('NFKC'), num(year)));
+  db.exec(`
+    CREATE TEMP VIEW vod_task_items AS
+      WITH grouped AS (
+        SELECT id, source_id, section, title, series_title, season, episode, episode_end, resolution, size, added_at,
+          CASE WHEN series_key IS NOT NULL THEN 'series:' ||
+            CASE WHEN series_key LIKE 'anime:%' THEN substr(series_key, 7)
+                 WHEN series_key LIKE 'tv:%' THEN substr(series_key, 4) ELSE series_key END
+            WHEN trim(title) <> '' THEN 'movie:' || vod_title_key(title, year)
+            ELSE id END AS task_work_key
+        FROM library_items WHERE missing = 0 AND ${ONLINE_SOURCE_SCOPE}
+      )
+      SELECT grouped.*, json_array(task_work_key, ${EPISODE_KEY}) AS episode_key FROM grouped;
+
+    CREATE TEMP VIEW vod_episode_repairs AS
+      SELECT * FROM (
+        SELECT r.*, i.task_work_key, i.episode_key, i.season, i.episode, i.episode_end,
+          ROW_NUMBER() OVER (
+            PARTITION BY i.episode_key, r.target
+            ORDER BY CASE r.status WHEN 'running' THEN 1 WHEN 'ready' THEN 2 WHEN 'native' THEN 3
+                      WHEN 'queued' THEN 4 ELSE 5 END, r.priority DESC, r.updated_at, r.item_id
+          ) AS preference
+        FROM video_repairs r JOIN vod_task_items i ON i.id = r.item_id
+      ) WHERE preference = 1;
+  `);
+
+  // Bind the episode key directly so SQLite can filter before ranking all repair jobs.
+  const episodeKey = db.prepare('SELECT episode_key FROM vod_task_items WHERE id = ?');
+  const episodeRepairs = db.prepare('SELECT * FROM vod_episode_repairs WHERE episode_key = ? ORDER BY target');
   const upsertStmt = db.prepare(UPSERT_ITEM_SQL);
   const saveTmdbMetadataStmt = db.prepare(`
     INSERT INTO tmdb_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -481,11 +517,14 @@ export function createRepository(file: string): Repository {
 
     listVodQualityItems(sourceId, retryBefore, preferredItemId, excludedItems = []) {
       return db.prepare(`
-        SELECT library_items.* FROM library_items LEFT JOIN vod_quality ON vod_quality.item_id = library_items.id
-        WHERE source_id = ? AND missing = 0 AND (checked_at IS NULL OR checked_at < ?)
-          AND library_items.id NOT IN (SELECT value FROM json_each(?))
-        ORDER BY (library_items.id = ?) DESC, COALESCE(season, 0) DESC, COALESCE(episode, 0) DESC, added_at DESC LIMIT 2
-      `).all(sourceId, retryBefore, JSON.stringify(excludedItems), preferredItemId ?? '').map(rowToItem);
+        WITH unavailable AS (
+          SELECT episode_key FROM vod_task_items JOIN vod_quality ON item_id = id WHERE checked_at >= ?
+          UNION SELECT episode_key FROM vod_task_items WHERE id IN (SELECT value FROM json_each(?))
+        )
+        SELECT library_items.* FROM library_items JOIN vod_task_items AS task USING (id)
+        WHERE task.source_id = ? AND task.episode_key NOT IN (SELECT episode_key FROM unavailable)
+        ORDER BY (task.id = ?) DESC, COALESCE(task.season, 0) DESC, COALESCE(task.episode, 0) DESC, task.added_at DESC LIMIT 2
+      `).all(retryBefore, JSON.stringify(excludedItems), sourceId, preferredItemId ?? '').map(rowToItem);
     },
 
     getVodQuality(itemId) {
@@ -524,35 +563,28 @@ export function createRepository(file: string): Repository {
 
     getNextVideoRepair(preferredItemId) {
       const row = db.prepare(`
-        SELECT video_repairs.* FROM video_repairs JOIN library_items AS items ON items.id = item_id
-          JOIN sources ON sources.id = items.source_id
-        WHERE status = 'queued' AND items.missing = 0 AND sources.enabled = 1
-          AND NOT EXISTS (
-            SELECT 1 FROM video_repairs AS other
-            WHERE other.item_id = video_repairs.item_id
-              AND (other.status = 'running'
-                OR (video_repairs.target = '2k' AND other.target = '4k' AND other.status = 'queued'))
-          )
-        ORDER BY (item_id = ?) DESC, (item_id = ? AND target = '4k') DESC,
-          video_repairs.priority DESC, video_repairs.updated_at, COALESCE(items.season, 1) DESC, items.episode DESC LIMIT 1
-      `).get(preferredItemId ?? '', preferredItemId ?? '');
+        WITH jobs AS MATERIALIZED (SELECT * FROM vod_episode_repairs)
+        SELECT * FROM jobs
+        WHERE status = 'queued'
+          AND episode_key NOT IN (SELECT episode_key FROM jobs WHERE status = 'running')
+          AND (target = '4k' OR episode_key NOT IN (SELECT episode_key FROM jobs WHERE target = '4k' AND status = 'queued'))
+        ORDER BY (episode_key = ?) DESC, priority DESC, updated_at, COALESCE(season, 1) DESC, episode DESC, item_id LIMIT 1
+      `).get(preferredItemId ? mustStr(episodeKey.get(preferredItemId)?.['episode_key']) : '');
       return row ? rowToRepair(row) : null;
     },
 
-
-    listVodWorkActivity(activeScrapes, queuedSources) {
+    listVodWorkActivity(activeScrapes, queuedSources, activeRepairs = []) {
       const rows = db.prepare(`
         WITH online AS MATERIALIZED (
-          SELECT id, source_id, work_key, COALESCE(series_title, title) AS title, season, episode, episode_end
-          FROM library_items
-          WHERE missing = 0 AND ${ONLINE_SOURCE_SCOPE} AND ${ONLINE_CATALOG_SCOPE.all}
+          SELECT id, source_id, task_work_key AS work_key, COALESCE(series_title, title) AS title, episode_key
+          FROM vod_task_items WHERE ${ONLINE_CATALOG_SCOPE.all}
         ), active_scrapes AS (SELECT value AS id FROM json_each(?)),
         queued_sources AS (SELECT value AS id FROM json_each(?)),
         activity AS (
-          SELECT online.work_key, online.season, online.episode, online.episode_end, 'scrape' AS kind,
+          SELECT online.work_key, online.episode_key, 'scrape' AS kind,
                  CASE WHEN active_scrapes.id IS NOT NULL THEN 4
-                      WHEN vod_quality.item_id IS NOT NULL THEN 2
-                      ELSE 3 END AS state,
+                      WHEN vod_quality.item_id IS NOT NULL THEN 3
+                      ELSE 2 END AS state,
                  vod_quality.item_id IS NOT NULL AS done, COALESCE(vod_quality.checked_at, 0) AS updated_at
           FROM online
           LEFT JOIN vod_quality ON vod_quality.item_id = online.id
@@ -560,27 +592,22 @@ export function createRepository(file: string): Repository {
           LEFT JOIN queued_sources ON queued_sources.id = online.source_id
           WHERE active_scrapes.id IS NOT NULL OR vod_quality.item_id IS NOT NULL OR queued_sources.id IS NOT NULL
           UNION ALL
-          SELECT online.work_key, online.season, online.episode, online.episode_end, target,
-                 CASE status WHEN 'running' THEN 4 WHEN 'queued' THEN 3 WHEN 'failed' THEN 1 ELSE 2 END,
+          SELECT online.work_key, online.episode_key, target,
+                 CASE status WHEN 'running' THEN 4 WHEN 'queued' THEN 2 WHEN 'failed' THEN 1 ELSE 3 END,
                  status IN ('ready', 'native') AS done, video_repairs.updated_at
           FROM online JOIN video_repairs ON video_repairs.item_id = online.id
           WHERE target IN ('2k', '4k') AND status IN ('running', 'queued', 'ready', 'native', 'failed')
         ), episode_tasks AS (
           SELECT work_key, kind, MAX(state) AS state, MAX(done) AS done, MAX(updated_at) AS updated_at
-          FROM activity GROUP BY work_key, kind, ${EPISODE_KEY}
-        ), tracked_works AS (
-          SELECT DISTINCT work_key FROM episode_tasks
-        ), indexed_episodes AS (
-          SELECT online.work_key, MAX(title) AS title
-          FROM online JOIN tracked_works USING (work_key)
-          GROUP BY online.work_key, ${EPISODE_KEY}
+          FROM activity GROUP BY work_key, kind, episode_key
         ), totals AS (
-          SELECT work_key, MAX(title) AS title, COUNT(*) AS total
-          FROM indexed_episodes GROUP BY work_key
+          SELECT work_key, MAX(title) AS title, COUNT(DISTINCT episode_key) AS total
+          FROM online GROUP BY work_key
         )
         SELECT work_key, title, kind, total,
-               SUM(state = 4) AS running, SUM(state = 3) AS queued,
-               SUM(done) AS completed, SUM(state = 1) AS failed, MAX(updated_at) AS updated_at
+               SUM(state = 4) AS running, SUM(state = 2) AS queued,
+               SUM(CASE WHEN kind = 'scrape' THEN done ELSE state = 3 END) AS completed,
+               SUM(state = 1) AS failed, MAX(updated_at) AS updated_at
         FROM episode_tasks JOIN totals USING (work_key)
         GROUP BY work_key, kind
         ORDER BY work_key, kind = 'scrape' DESC, kind
@@ -603,6 +630,23 @@ export function createRepository(file: string): Repository {
           updatedAt: mustNum(row['updated_at']),
         });
       }
+      if (activeRepairs.length) {
+        const progress = new Map(activeRepairs.map((repair) => [repair.itemId, repair]));
+        const activeRows = db.prepare(`
+          SELECT item_id, task_work_key, season, episode, target FROM vod_episode_repairs
+          WHERE status = 'running' AND item_id IN (SELECT value FROM json_each(?))
+          ORDER BY season, episode, episode_end
+        `).all(JSON.stringify([...progress.keys()]));
+        for (const row of activeRows) {
+          const itemId = mustStr(row['item_id']);
+          const active = progress.get(itemId);
+          const task = works.get(mustStr(row['task_work_key']))?.tasks.find(({ kind }) => kind === row['target']);
+          if (!task || !active || task.kind !== active.target) continue;
+          (task.activeRepairs ??= []).push({
+            itemId, season: num(row['season']), episode: num(row['episode']), progress: active.progress,
+          });
+        }
+      }
       return [...works.values()];
     },
 
@@ -610,15 +654,18 @@ export function createRepository(file: string): Repository {
       if (!item.seriesKey) return [];
       return db.prepare(`
         WITH ranked AS (
-          SELECT id, season, episode, episode_end, ROW_NUMBER() OVER (
-            PARTITION BY ${EPISODE_KEY} ORDER BY (id = ?) DESC, ${FILE_PREFERENCE}
+          SELECT id, season, episode, episode_end, episode_key, ROW_NUMBER() OVER (
+            PARTITION BY episode_key ORDER BY (id = ?) DESC, ${FILE_PREFERENCE}
           ) AS preference
-          FROM library_items WHERE series_key = ? AND missing = 0 AND ${ONLINE_SOURCE_SCOPE}
+          FROM vod_task_items WHERE task_work_key = (SELECT task_work_key FROM vod_task_items WHERE id = ?)
+        ), episodes AS (
+          SELECT COALESCE(jobs.item_id, ranked.id) AS id, ranked.season, ranked.episode, ranked.episode_end,
+                 COALESCE(jobs.status, 'waiting') AS status
+          FROM ranked LEFT JOIN vod_episode_repairs AS jobs ON jobs.episode_key = ranked.episode_key AND jobs.target = ?
+          WHERE ranked.preference = 1
         )
-        SELECT ranked.id, ranked.season, ranked.episode, COALESCE(video_repairs.status, 'waiting') AS status
-        FROM ranked LEFT JOIN video_repairs ON item_id = ranked.id AND target = ?
-        WHERE preference = 1 ORDER BY ${FIRST_EPISODE_ORDER}
-      `).all(item.id, item.seriesKey, target).map((row) => ({
+        SELECT * FROM episodes ORDER BY ${FIRST_EPISODE_ORDER}
+      `).all(item.id, item.id, target).map((row) => ({
         itemId: mustStr(row['id']),
         season: num(row['season']),
         episode: num(row['episode']),
@@ -628,18 +675,32 @@ export function createRepository(file: string): Repository {
 
     finishVideoRepair(job) {
       tx(() => {
-        const expandSeries = db.prepare('SELECT expand_series FROM video_repairs WHERE item_id = ? AND target = ?')
-          .get(job.itemId, job.target)?.['expand_series'];
         repo.saveVideoRepair(job);
-        if (!bool(expandSeries)) return;
+        const expanded = db.prepare(`
+          UPDATE video_repairs SET expand_series = 0
+          WHERE target = ? AND expand_series = 1 AND item_id IN (
+            SELECT id FROM vod_task_items WHERE episode_key = (SELECT episode_key FROM vod_task_items WHERE id = ?)
+          )
+        `).run(job.target, job.itemId);
+        if (!expanded.changes) return;
         const item = repo.getItem(job.itemId);
         if (item && !item.missing) {
           for (const episode of repo.listVideoRepairEpisodes(item)) {
             if (episode.itemId !== job.itemId) repo.queueVideoRepair(episode.itemId, '4k', { priority: 1 });
           }
         }
-        db.prepare('UPDATE video_repairs SET expand_series = 0 WHERE item_id = ? AND target = ?').run(job.itemId, job.target);
       });
+    },
+
+    listEpisodeRepairs(itemId) {
+      const key = str(episodeKey.get(itemId)?.['episode_key']);
+      return key ? episodeRepairs.all(key).map(rowToRepair) : [];
+    },
+
+    sameVodEpisode(firstId, secondId) {
+      if (firstId === secondId) return true;
+      const key = episodeKey.get(firstId)?.['episode_key'];
+      return key !== undefined && key === episodeKey.get(secondId)?.['episode_key'];
     },
 
     listVideoRepairs(itemId) {

@@ -84,6 +84,100 @@ test('片源任务按作品与分集去重，汇总全库进行中和已完成�
   }
 });
 
+test('同名电影和动画片源合并为一张任务卡，保留独立片名和不同年份的版本', () => {
+  const repo = createRepository(':memory:');
+  const alternate = { ...source, id: 'alternate' };
+  const movie = {
+    ...episode('movie', 1), section: 'movie' as const, title: '测试作品', seriesKey: null,
+    seriesTitle: null, season: null, episode: null,
+  };
+  const animation = { ...movie, id: 'animation', section: 'anime' as const, sourceId: alternate.id, title: '测试 作品' };
+  try {
+    repo.insertSources([source, alternate]);
+    repo.upsertItems([movie, animation,
+      { ...movie, id: 'special', path: 'special.mp4', title: '测试作品：编年史' },
+      { ...movie, id: 'remake', path: 'remake.mp4', year: 2024 },
+      { ...movie, id: 'original', path: 'original.mp4', year: 1990 },
+    ]);
+    for (const id of ['movie', 'animation', 'special', 'remake', 'original']) repo.queueVideoRepair(id, '4k');
+    const active = [movie, animation].map(({ id }) => {
+      const job = repo.listVideoRepairs(id)[0]!;
+      repo.saveVideoRepair({ ...job, status: 'running' });
+      return { itemId: id, target: job.target, progress: { phase: 'downloading' as const, percent: 12 } };
+    });
+    repo.saveVodQuality(movie.id, null);
+    const works = repo.listVodWorkActivity([], [alternate.id], active);
+    assert.equal(works.length, 4);
+    const card = works.find(({ tasks }) => tasks.some(({ running }) => running > 0))!;
+    const repair = card.tasks.find(({ kind }) => kind === '4k')!;
+    assert.deepEqual([repair.total, repair.running, repair.activeRepairs?.length], [1, 1, 1]);
+    const check = card.tasks.find(({ kind }) => kind === 'scrape')!;
+    assert.deepEqual([check.total, check.completed, check.queued], [1, 1, 0]);
+    assert.equal(works.filter(({ title }) => title === '测试作品：编年史').length, 1);
+    assert.equal(repo.listVodQualityItems(alternate.id, 0).length, 0);
+    repo.invalidateVodQuality(movie.id);
+    assert.equal(repo.listVodQualityItems(alternate.id, 0, undefined, [movie.id]).length, 0);
+    assert.equal(repo.listVodQualityItems(alternate.id, 0)[0]?.id, animation.id);
+    assert.ok(repo.getItem(animation.id) && repo.getItem(movie.id));
+  } finally {
+    repo.close();
+  }
+});
+
+test('旧队列的多条片源共用同季同集的修复，切换片源可看到相同进度', async () => {
+  const repo = createRepository(':memory:');
+  const alternates = Array.from({ length: 5 }, (_, index) => ({ ...source, id: 'route-' + index }));
+  const items = alternates.map(({ id }) => ({ ...episode(id, 1, 2), sourceId: id }));
+  const firstSeason = { ...episode('season-one', 1), sourceId: alternates[0]!.id };
+  const starts: string[] = [];
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  repo.insertSources(alternates);
+  repo.upsertItems([...items, firstSeason]);
+  for (const item of items) {
+    repo.queueVideoRepair(item.id, '4k');
+    repo.saveVideoRepair({ ...repo.listVideoRepairs(item.id)[0]!, status: 'running' });
+    repo.queueVideoRepair(item.id, '2k');
+  }
+  repo.queueVideoRepair(firstSeason.id, '4k');
+  const pool = new VodTaskPool();
+  const queue = new VideoRepairQueue(repo, tools, () => '.', media, () => {}, () => {},
+    async (_tools, _media, target, _directory, id, _anime, _signal, progress) => {
+      starts.push(id + ':' + target);
+      progress?.({ phase: 'downloading', percent: 27 });
+      await gate;
+      return null;
+    }, pool);
+  try {
+    queue.start();
+    await waitFor(() => starts.length >= 2);
+    assert.equal(pool.running, 2);
+    const alternate = items.find((item) => !starts.includes(item.id + ':4k'))!;
+    queue.enqueuePlayback(alternate);
+    assert.equal(pool.running, 2);
+    const status = queue.getProgress(alternate);
+    assert.equal(status.current?.status, 'running');
+    assert.equal(status.active?.progress.percent, 27);
+    assert.equal(status.series?.total, 2);
+    assert.equal(queue.getProgress(alternate, '2k').runningTarget, '4k');
+    const works = repo.listVodWorkActivity([], [], queue.getActiveRepairs());
+    assert.equal(works.length, 1);
+    assert.deepEqual(works[0]?.tasks.find(({ kind }) => kind === '4k')?.activeRepairs?.map((entry) => entry.season), [1, 2]);
+    release();
+    await waitFor(() => pool.running === 0);
+    assert.equal(starts.length, 3);
+    assert.equal(starts.filter((key) => key.endsWith(':2k')).length, 1);
+    assert.equal(queue.getProgress(alternate).series?.completed, 2);
+    assert.equal(repo.getNextVideoRepair(), null);
+    assert.ok(items.every(({ id }) => repo.listEpisodeRepairs(id).every(({ status }) => status === 'native')));
+  } finally {
+    release();
+    queue.dispose();
+    await waitFor(() => pool.running === 0);
+    repo.close();
+  }
+});
+
 test('首次入库默认从首集开始，六小时刷新只将新集加入 4K 队列', async () => {
   const repo = createRepository(':memory:');
   const config: OnlineSourceConfig = { kind: 'online', url: 'https://example.com/playlist.m3u', vodOnly: true };

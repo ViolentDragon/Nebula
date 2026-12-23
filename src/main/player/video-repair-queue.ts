@@ -90,9 +90,10 @@ export class VideoRepairQueue {
   enqueuePlayback(item: MediaItem): void {
     this.checkRepairFile(item.id, '4k');
     const current = this.queueSeriesFrom(item, PLAYBACK_PRIORITY, true);
-    this.preferredItemId = item.id;
+    this.preferredItemId = current?.itemId ?? item.id;
     if (current?.status === 'queued') {
-      const sameEpisode = this.processing.get(item.id);
+      const running = this.repo.listEpisodeRepairs(item.id).find(({ status }) => status === 'running');
+      const sameEpisode = running && this.processing.get(running.itemId);
       if (sameEpisode?.target === '2k') sameEpisode.abort.abort();
       else if (this.pool.running >= this.pool.limit
           && ![...this.processing.values()].some(({ abort }) => abort.signal.aborted)) {
@@ -106,7 +107,7 @@ export class VideoRepairQueue {
 
   private queueSeriesFrom(item: MediaItem, priority: number, retry: boolean) {
     this.repo.queueVideoRepair(item.id, '4k', { retry, priority, expandSeries: Boolean(item.seriesKey) });
-    const job = this.repo.listVideoRepairs(item.id).find(({ target }) => target === '4k');
+    const job = this.repo.listEpisodeRepairs(item.id).find(({ target }) => target === '4k');
     if (job && job.status !== 'queued' && job.status !== 'running') this.repo.finishVideoRepair(job);
     return job;
   }
@@ -118,8 +119,10 @@ export class VideoRepairQueue {
 
   getProgress(item: MediaItem, target: VideoRepairTarget = '4k'): VideoRepairOverview {
     const episodes = this.repo.listVideoRepairEpisodes(item, target);
-    const job = this.repo.listVideoRepairs(item.id).find((entry) => entry.target === target);
-    const currentRepair = this.processing.get(item.id);
+    const jobs = this.repo.listEpisodeRepairs(item.id);
+    const job = jobs.find((entry) => entry.target === target);
+    const running = jobs.find(({ status }) => status === 'running');
+    const currentRepair = running && this.processing.get(running.itemId);
     const playingRepair = currentRepair?.target === target && !currentRepair.abort.signal.aborted ? currentRepair : undefined;
     const otherEpisode = episodes.find(({ itemId, status }) => {
       const repair = this.processing.get(itemId);
@@ -148,7 +151,7 @@ export class VideoRepairQueue {
   }
 
   private checkRepairFile(itemId: string, target: VideoRepairTarget): void {
-    const existing = this.repo.listVideoRepairs(itemId).find((job) => job.target === target);
+    const existing = this.repo.listEpisodeRepairs(itemId).find((job) => job.target === target);
     if (existing?.status === 'ready' && (!existing.video || !existsSync(existing.video.path))) {
       this.repo.saveVideoRepair({ ...existing, status: 'failed', error: '修复文件已移除', video: null });
     }
@@ -198,7 +201,7 @@ export class VideoRepairQueue {
       const source = item && this.repo.getSource(item.sourceId);
       if (!item || item.missing || !source?.enabled) throw new Error('此视频的片源已移除或停用');
       const progress = (update: VideoRepairProgress) => { processing.progress = update; };
-      const cached = job.target === '2k' ? this.repo.listVideoRepairs(item.id)
+      const cached = job.target === '2k' ? this.repo.listEpisodeRepairs(item.id)
         .find(({ target, status }) => target === '4k' && status === 'ready')?.video : null;
       let video = cached && existsSync(cached.path)
         ? await this.restore(tools, { url: cached.path, headers: {} }, job.target, this.directory(),

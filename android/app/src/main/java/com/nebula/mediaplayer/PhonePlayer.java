@@ -41,7 +41,8 @@ final class PhonePlayer {
     private final FrameLayout video;
     private final SurfaceView surface;
     private final TextView status, time, toggle, fullscreen, quality, qualityStatus;
-    private final LinearLayout controlsBox;
+    private final LinearLayout controlsBox, controlArea, transportRow, optionRow;
+    private final TextView jumpBack, jumpForward, sourceButton;
     private final StandaloneLibrary onlineLibrary;
     private final Runnable hideControls = () -> { if (this.full && !this.dragging) hideFullscreenControls(); };
     private QualityVideoView renderer;
@@ -83,6 +84,7 @@ final class PhonePlayer {
         video.addView(surface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         status = activity.text("正在获取播放地址…", 14, MainActivity.FG);
         status.setGravity(Gravity.CENTER);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setPadding(activity.dp(18), 0, activity.dp(18), 0);
         video.addView(status, new FrameLayout.LayoutParams(-1, -1));
         video.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitVideo());
@@ -114,13 +116,16 @@ final class PhonePlayer {
 
         controlsBox = activity.column();
         controlsBox.setBackgroundColor(MainActivity.PLAYER);
+        controlsBox.setPadding(activity.dp(10),activity.dp(5),activity.dp(10),activity.dp(8));
         view.addView(controlsBox, new LinearLayout.LayoutParams(-1, -2));
         progress = new SeekBar(activity);
         progress.setMax(1000);
         progress.setEnabled(false);
         progress.setContentDescription("播放进度");
         progress.setProgressTintList(ColorStateList.valueOf(MainActivity.ACCENT));
-        controlsBox.addView(progress, new LinearLayout.LayoutParams(-1, activity.dp(32)));
+        progress.setThumbTintList(ColorStateList.valueOf(MainActivity.ACCENT_LIGHT));
+        progress.setProgressBackgroundTintList(ColorStateList.valueOf(MainActivity.BORDER));
+        controlsBox.addView(progress, new LinearLayout.LayoutParams(-1, activity.dp(48)));
         progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                 if (fromUser && prepared) time.setText(clock((long) player.getDuration() * value / 1000) + " / " + clock(player.getDuration()));
@@ -133,36 +138,87 @@ final class PhonePlayer {
             }
         });
 
-        LinearLayout controls = activity.row();
-        controls.setGravity(Gravity.CENTER_VERTICAL);
-        controls.setPadding(activity.dp(8), 0, activity.dp(8), activity.dp(6));
-        controlsBox.addView(controls, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout info = activity.column();
-        TextView title = activity.text(MainActivity.title(item) + MainActivity.episodeSuffix(item), 12, MainActivity.FG);
+        LinearLayout info = activity.row();
+        info.setGravity(Gravity.CENTER_VERTICAL);
+        info.setPadding(activity.dp(12), 0, activity.dp(12), 0);
+        LinearLayout identity = activity.column();
+        TextView title = activity.heading(MainActivity.title(item) + MainActivity.episodeSuffix(item), 14);
         title.setSingleLine();
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        info.addView(title);
-        time = activity.text("00:00", 11, MainActivity.MUTED);
-        info.addView(time);
-        qualityStatus = activity.text("", 11, MainActivity.MUTED);
+        identity.addView(title);
+        qualityStatus = activity.text("", 12, MainActivity.MUTED);
         qualityStatus.setSingleLine();
         qualityStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        info.addView(qualityStatus);
-        controls.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-        controls.addView(activity.action("−10秒", () -> jump(-10_000)));
-        toggle = activity.action("暂停", this::toggle);
-        controls.addView(toggle);
-        controls.addView(activity.action("+10秒", () -> jump(10_000)));
-        fullscreen = activity.action("全屏", () -> activity.setFullscreen(!full));
-        controls.addView(fullscreen);
-        quality = activity.action("1080p", this::pickQuality);
-        if (onlineLibrary != null) controls.addView(activity.action("片源", this::scrapeMenu), controls.getChildCount() - 1);
-        if (QualityVideoView.supported(activity)) {
-            controls.addView(quality, controls.getChildCount() - 1);
-            enableRenderer();
-        }
+        identity.addView(qualityStatus);
+        info.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
+        time = activity.text("00:00 / 00:00", 12, MainActivity.MUTED);
+        time.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        time.setFontFeatureSettings("tnum");
+        time.setSingleLine(true);
+        time.setPadding(activity.dp(8), 0, 0, 0);
+        int timeWidth = (int) Math.ceil(time.getPaint().measureText("00:00:00 / 00:00:00")) + activity.dp(8);
+        info.addView(time, new LinearLayout.LayoutParams(Math.max(activity.dp(116), timeWidth), -2));
+        controlsBox.addView(info, new LinearLayout.LayoutParams(-1, -2));
+
+        controlArea = activity.column();
+        controlsBox.addView(controlArea, new LinearLayout.LayoutParams(-1, -2));
+        transportRow = activity.row();
+        transportRow.setGravity(Gravity.CENTER);
+        transportRow.setPadding(0, activity.dp(4), 0, activity.dp(4));
+        controlArea.addView(transportRow);
+        optionRow = activity.row();
+        optionRow.setGravity(Gravity.CENTER);
+        controlArea.addView(optionRow);
+        jumpBack = activity.action("10 秒", () -> jump(-10_000));
+        jumpBack.setContentDescription("后退十秒");
+        jumpBack.setCompoundDrawablesRelative(activity.icon(R.drawable.control_rewind, MainActivity.ACCENT_LIGHT, 19), null, null, null);
+        addControl(transportRow, jumpBack, false);
+        toggle = activity.chip("播放", true, this::toggle);
+        toggle.setCompoundDrawablesRelative(activity.icon(R.drawable.control_play, MainActivity.ACCENT_INK, 21), null, null, null);
+        addControl(transportRow, toggle, true);
+        jumpForward = activity.action("10 秒", () -> jump(10_000));
+        jumpForward.setContentDescription("快进十秒");
+        jumpForward.setCompoundDrawablesRelative(null, null, activity.icon(R.drawable.control_forward, MainActivity.ACCENT_LIGHT, 19), null);
+        addControl(transportRow, jumpForward, false);
+        sourceButton = onlineLibrary == null ? null : activity.chip("切换片源", false, this::scrapeMenu);
+        if (sourceButton != null) addControl(optionRow, sourceButton, false);
+        quality = activity.chip("1080p", false, this::pickQuality);
+        if (QualityVideoView.supported(activity)) { addControl(optionRow, quality, false); enableRenderer(); }
+        fullscreen = activity.chip("全屏", false, () -> activity.setFullscreen(!full));
+        fullscreen.setCompoundDrawablesRelative(activity.icon(R.drawable.control_full, MainActivity.ACCENT_LIGHT, 17), null, null, null);
+        fullscreen.setContentDescription("进入全屏");
+        addControl(optionRow, fullscreen, false);
+        layoutForWidth();
+        setTransportEnabled(false);
         ui.post(tick);
         open();
+    }
+
+    private void addControl(LinearLayout row, TextView control, boolean primary) {
+        control.setTextSize(primary ? 15 : 13);
+        control.setPadding(activity.dp(6), activity.dp(6), activity.dp(6), activity.dp(6));
+        control.setCompoundDrawablePadding(activity.dp(5));
+        control.setMinimumHeight(activity.dp(primary ? 54 : 48));
+        control.setMaxLines(2);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, primary ? 1.15f : 1f);
+        params.setMarginStart(activity.dp(3));
+        params.setMarginEnd(activity.dp(3));
+        row.addView(control, params);
+    }
+
+    void layoutForWidth() {
+        boolean wide = activity.getResources().getConfiguration().screenWidthDp >= 600
+                && activity.getResources().getConfiguration().fontScale < 1.3f;
+        controlArea.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        transportRow.setLayoutParams(wide ? new LinearLayout.LayoutParams(0,-2,1) : new LinearLayout.LayoutParams(-1,-2));
+        optionRow.setLayoutParams(wide ? new LinearLayout.LayoutParams(0,-2,1) : new LinearLayout.LayoutParams(-1,-2));
+    }
+
+    private void setTransportEnabled(boolean enabled) {
+        jumpBack.setEnabled(enabled);
+        jumpForward.setEnabled(enabled);
+        toggle.setEnabled(enabled);
+        if (sourceButton != null) sourceButton.setEnabled(enabled);
     }
 
     private void enableRenderer() {
@@ -197,7 +253,9 @@ final class PhonePlayer {
                 failed.shutdown();
                 video.removeView(failed);
                 surface.setVisibility(View.VISIBLE);
-                quality.setVisibility(View.GONE);
+                quality.setText("画质");
+                quality.setEnabled(false);
+                quality.setContentDescription("画质调节不可用，使用系统画质");
                 qualityStatus.setText("使用系统画质");
                 fitVideo();
             }
@@ -286,6 +344,7 @@ final class PhonePlayer {
                 prepared = true;
                 lastSync = System.currentTimeMillis();
                 progress.setEnabled(true);
+                setTransportEnabled(true);
                 status.setVisibility(View.GONE);
                 if (resume > 0 && resume < mp.getDuration()) seek(resume);
                 if (activity.isVisible() && playAfterPrepare) mp.start();
@@ -385,7 +444,11 @@ final class PhonePlayer {
         }
         boolean playing = player.isPlaying();
         video.setKeepScreenOn(playing);
-        toggle.setText(playing ? "暂停" : "播放");
+        String label = playing ? "暂停" : "播放";
+        if (!label.contentEquals(toggle.getText())) {
+            toggle.setText(label);
+            toggle.setCompoundDrawablesRelative(activity.icon(playing ? R.drawable.control_pause : R.drawable.control_play, MainActivity.ACCENT_INK, 21), null, null, null);
+        }
     }
 
     private void sync(boolean finished) {
@@ -406,7 +469,9 @@ final class PhonePlayer {
     void setFullscreen(boolean fullscreenMode) {
         if (full == fullscreenMode) return;
         full = fullscreenMode;
-        fullscreen.setText(fullscreenMode ? "退出全屏" : "全屏");
+        fullscreen.setText(fullscreenMode ? "退出" : "全屏");
+        fullscreen.setCompoundDrawablesRelative(activity.icon(fullscreenMode ? R.drawable.control_exit : R.drawable.control_full, MainActivity.ACCENT_LIGHT, 17), null, null, null);
+        fullscreen.setContentDescription(fullscreenMode ? "退出全屏" : "进入全屏");
         ui.removeCallbacks(hideControls);
         if (full) {
             view.removeView(controlsBox);
@@ -537,6 +602,7 @@ final class PhonePlayer {
     private void release() {
         video.setKeepScreenOn(false);
         prepared = false;
+        setTransportEnabled(false);
         if (player != null) {
             player.reset();
             player.release();

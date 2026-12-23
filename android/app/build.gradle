@@ -6,8 +6,8 @@ android {
         applicationId 'com.nebula.mediaplayer'
         minSdk 23
         targetSdk 34
-        versionCode 5
-        versionName '0.2.3'
+        versionCode 6
+        versionName '1.5.0'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8

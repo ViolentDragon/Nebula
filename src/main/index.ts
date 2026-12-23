@@ -812,7 +812,7 @@ function sendPlayerState(state: PlayerState): void {
     broadcast(IPC.evPlayer, state);
     return;
   }
-  const videoRepairs = repo.listVideoRepairs(session.item.id).map(({ target, status, error }) => ({ target, status, error }));
+  const videoRepairs = repo.listEpisodeRepairs(session.item.id).map(({ target, status, error }) => ({ target, status, error }));
   broadcast(IPC.evPlayer, {
     ...state, vodSourceId: session.currentId, vodQuality: session.quality, vodSwitch: session.switching, videoRepairs,
   });
@@ -829,7 +829,7 @@ function availableRepairTools() {
 }
 
 function addVideoRepairChoices(session: VodPlaybackSession): void {
-  for (const job of repo.listVideoRepairs(session.item.id)) {
+  for (const job of repo.listEpisodeRepairs(session.item.id)) {
     const id = repairSourceId(job.target);
     if (job.status !== 'ready' || !job.video || !existsSync(job.video.path)) continue;
     const resolution = job.target.toUpperCase();
@@ -1714,16 +1714,7 @@ function registerIpc(): void {
     if (vodPlayback && vodPlayback.scrapeRunning === vodPlayback.scrape.signal && !vodPlayback.scrape.signal.aborted) {
       scraping.add(vodPlayback.item.id);
     }
-    const works = repo.listVodWorkActivity([...scraping], scrape?.queuedSources ?? []);
-    const byWork = new Map(works.map((work) => [work.workKey, work]));
-    for (const active of repairQueue?.getActiveRepairs() ?? []) {
-      const item = repo.getItem(active.itemId);
-      if (!item?.workKey) continue;
-      const task = byWork.get(item.workKey)?.tasks.find(({ kind }) => kind === active.target);
-      if (task) {
-        (task.activeRepairs ??= []).push({ itemId: item.id, season: item.season, episode: item.episode, progress: active.progress });
-      }
-    }
+    const works = repo.listVodWorkActivity([...scraping], scrape?.queuedSources ?? [], repairQueue?.getActiveRepairs());
     return { works, running: vodTaskPool.running, limit: vodTaskPool.limit };
   });
   handle(IPC.videoRepairProgress, (payload: { itemId: string; target?: VideoRepairTarget }) => {
@@ -1792,7 +1783,7 @@ async function bootstrap(): Promise<void> {
     }, (itemId) => {
       const state = controller?.getState();
       const session = state && vodPlaybackFor(state);
-      if (state && session?.item.id === itemId) {
+      if (state && session && repo.sameVodEpisode(session.item.id, itemId)) {
         addVideoRepairChoices(session);
         sendPlayerState(state);
       }

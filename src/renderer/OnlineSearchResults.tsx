@@ -35,9 +35,18 @@ export function OnlineSearchResults({ keyword, pending, onOpen }: {
     setAttempt((value) => value + 1);
   };
 
+  // Titles, release years and media types keep seasons and separate editions distinct.
+  const groups = new Map<string, VodSearchHit[]>();
+  for (const hit of result?.hits ?? []) {
+    const key = JSON.stringify([hit.title.normalize('NFKC').trim(), hit.year ?? null, hit.section]);
+    const matches = groups.get(key) ?? [];
+    matches.push(hit);
+    groups.set(key, matches);
+  }
+
   return <section className="catalog-vod" aria-label="在线搜索结果" aria-busy={!result && !error}>
     <div className="catalog-heading">
-      <h2>在线搜索结果</h2>
+      <h2>在线搜索结果</h2>{result ? <span>{groups.size} 部作品 · {result.hits.length} 条线路</span> : null}
       {result?.unavailable || error ? <button className="btn btn--ghost btn--sm" onClick={retry}>重试在线搜索</button> : null}
     </div>
     <details className="catalog-vod__sources">
@@ -48,20 +57,26 @@ export function OnlineSearchResults({ keyword, pending, onOpen }: {
     {error ? <small role="status">在线搜索暂时无法使用。</small> : null}
     {result && !result.hits.length ? <small role="status">可连接的在线片源没有匹配结果。</small> : null}
     {result?.unavailable ? <small role="status">{result.unavailable} 个片源暂时无法连接。</small> : null}
-    {result?.hits.length ? <ul className="catalog-vod__results">
-      {result.hits.map((hit) => {
-        const key = hit.source + ':' + hit.id;
-        return <li key={key}>
-          <button className="btn btn--ghost catalog-vod__hit" data-return-key={'vod:' + key}
-            disabled={pending === key} onClick={() => onOpen(hit)}>
-            <span className="catalog-vod__title">
-              <MediaSourceBadges origins={['online']} />
-              <strong>{hit.title}</strong>
-            </span>
-            <small>{pending === key ? '正在读取分集…'
-              : [SECTION_LABEL[hit.section], hit.year, hit.status, hit.sourceName].filter(Boolean).join(' · ')}</small>
-            <Icon name="forward" />
-          </button>
+    {groups.size ? <ul className="catalog-vod__results">
+      {[...groups].map(([groupKey, hits]) => {
+        const first = hits[0]!;
+        return <li key={groupKey} className="catalog-vod__work">
+          <header className="catalog-vod__work-heading">
+            <div className="catalog-vod__title">
+              <h3>{first.title}</h3><MediaSourceBadges origins={['online']} />
+            </div>
+            <small>{[SECTION_LABEL[first.section], first.year, hits.length + ' 条线路'].filter(Boolean).join(' · ')}</small>
+          </header>
+          <div className="catalog-vod__routes">
+            {hits.map((hit) => {
+              const key = hit.source + ':' + hit.id;
+              return <button key={key} className="catalog-vod__hit" data-return-key={'vod:' + key}
+                disabled={pending === key} onClick={() => onOpen(hit)}>
+                <span><strong>{hit.sourceName}</strong><small>{pending === key ? '正在读取分集…' : hit.status || '可查看'}</small></span>
+                <Icon name="forward" />
+              </button>;
+            })}
+          </div>
         </li>;
       })}
     </ul> : null}
